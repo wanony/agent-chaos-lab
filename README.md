@@ -84,6 +84,25 @@ All screenshots below are genuine headless Apple Silicon Metal + CoreText render
 
 ---
 
+## Integrated Companion Demo (`revctx` × `Agent Chaos Lab`)
+
+A standalone MIT-licensed offline companion demo pairs this repository (`46a23f0418ed3b1fa2d5c00318f79c05a7ede936`) with published [`wanony/revctx`](https://github.com/wanony/revctx) (`d9b3874cc6672cd1985351a4347f3a68bf5130b4`) on a purpose-built Python package (`quota-budget-calc`, zero private/client code):
+
+- **Companion repository:** [`wanony/agent-chaos-revctx-demo`](https://github.com/wanony/agent-chaos-revctx-demo) (pinned commit [`44b4951c0f17cf7d2b9cafe93f3c9f9381476b96`](https://github.com/wanony/agent-chaos-revctx-demo/tree/44b4951c0f17cf7d2b9cafe93f3c9f9381476b96))
+- **Walkthrough video (23s, `1920×1080` H.264, `623,873` bytes):** [release `v0.1.0-demo`](https://github.com/wanony/agent-chaos-revctx-demo/releases/tag/v0.1.0-demo) · [direct MP4 download](https://github.com/wanony/agent-chaos-revctx-demo/releases/download/v0.1.0-demo/revctx-agent-chaos-lab-demo-walkthrough.mp4) (`sha256: 71e6fc45a0a61452ce53359af48bea0ce711f6d521b5eb9e264e68bbe0095162`)
+
+| Demo stage | Observed behavior | Exit | `report_hash_hex` |
+| --- | --- | ---: | --- |
+| **1 — Baseline (`Commit A`)** | Genuine `revctx` MCP pinned queries (`resolved_oid == ec37ebf1`, `blob_oid == c1060150`) + `8/8` real `unittest` passes + `scripted-review` fixture | `0` (`ALLOW`) | `9fcb07cdd063cb86` |
+| **2 — Regression (`Commit B`)** | Uncommitted dirty edit excluded from `Commit A` pinned read (`repo_root_mismatch` on linked worktree); `2/10` real test failures on `6d71d768` override stale `Commit A` pass | `1` (`BLOCK`) | `73c5a61974d09da8` |
+| **3a — Stale replay (`Commit C`)** | Actual stale `Commit A` passing receipts replayed against fixed `Commit C` (`c97b514f`, new `blob_oid == 64ec4048`) refused (`WrongRevisionStale`) | `3` (`HOLD`) | `f878eab953d0fef3` |
+| **3b — Unbound XML (`Commit C`)** | Pre-existing `Commit A` XML imported via `from-junit` (no `--repo`) downgraded to `unknown` | `3` (`HOLD`) | `00d0186db9fc003f` |
+| **4 — Fresh run (`Commit C`)** | Execution-bound `10/10` real `unittest` passes on exact `Commit C` (`c97b514f`) + `scripted-review` fixture | `0` (`ALLOW`) | `e090a4d3a38d3305` |
+
+> **Demo caveats & disclosure:** `revctx` MCP queries, stdlib `unittest` runs via `run-junit`, and `chaos.gate` evaluations execute live; `scripted-review` (producer `scripted-fixture`) receipts are **scripted synthetic fixtures** satisfying the two-check demo policy, not independent reviews. This offline example does **not** claim live model agents, production CI, cryptographic security attestation, sandboxing (`allow_ffi: true` and two-snapshot `run-junit` are not sandboxes), or production safety (bounded model checking ≠ production security; Blood `v0.0.24` is early pre-alpha).
+
+---
+
 ## Reproducible Quick Start & Demo
 
 ### 1. Install pinned Blood `v0.0.24`
