@@ -1,5 +1,15 @@
 # Agent Chaos Lab
 
+> **Archived / Concluded Experiment:** This repository is archived, unmaintained, and **not** a production tool.
+>
+> *I built a release gate and discovered GitHub had beaten me to most of it.*
+>
+> After testing the release gate against a real bug fix in public [`wanony/rollout-tcg`](https://github.com/wanony/rollout-tcg) ([`eval/chaos-gate-2026-12-29`](https://github.com/wanony/rollout-tcg/tree/eval/chaos-gate-2026-12-29) · [`ece720c`](https://github.com/wanony/rollout-tcg/commit/ece720c27471eae86dbbe0d877187c7ad36b0841); scoped `31/31` hosted CI: [run `52599251592`](https://github.com/wanony/rollout-tcg/actions/runs/52599251592); full-solution `NU1902` failure in `IdentityService`: [run `52599251515`](https://github.com/wanony/rollout-tcg/actions/runs/52599251515)), the experiment reached a candid conclusion:
+>
+> - **What worked:** Held stale passing receipts (`WrongRevisionStale`, `HOLD`, exit `3`) and caught a skipped xUnit test (`[Fact(Skip=...)]`, `HOLD`, exit `3` where plain `dotnet test` exited `0`).
+> - **What failed or added friction:** Accepted forged local schema-v1 receipts against a failing commit (`ALLOW`, exit `0` — local format/policy checking is **not** cryptographic attestation); falsely blocked green scoped CI when unfiltered `check-runs` included unrelated `ci.yml` failures; and required manual integration glue (a custom TRX→JUnit bridge, JSON filtering, and manual `from-review` transcription).
+> - **Conclusion:** Ordinary required CI status checks (bound server-side to `head_sha`) plus independent code review cover most of the practical value with far less ceremony. Full write-up: [https://portfolio.wanony.dev/case-studies/#rollout-tcg](https://portfolio.wanony.dev/case-studies/#rollout-tcg).
+
 A deterministic **software-factory release confidence gate** and **native macOS Metal agent-trace replay workbench**, written in Anomaly's [Blood](https://github.com/anomalyco/blood) language (pinned to **`v0.0.24`**). It binds schema-v1 check receipts to an exact Git revision to catch stale green runs (`HOLD`, exit `3`), enforces current-revision failures (`BLOCK`, exit `1`), and replays fictional multi-agent failure scenarios against six independent protocol invariants.
 
 > **Scope & honesty:** All simulation traces are synthetic (`simulated: true`). This project is **not** a production agent runner, sandbox, live hosted CI service, or security enforcement tool. Release-gate parity tests compare a clean local environment against simulated CI environment variables (`CI=true GITHUB_ACTIONS=true GITHUB_WORKFLOW=release-gate`), not a live hosted CI deployment. The gate is a local format and policy check — receipts are only as trustworthy as their producer, with **no cryptographic attestation, producer authentication, or signing**, and `run-junit`'s two-snapshot Git check cannot detect temporary repository changes made and restored before post-run inspection. Blood `v0.0.24` is early pre-alpha with no backward-compatibility guarantee before 1.0, known ownership-checker gaps, and unaudited cryptography/TLS.
@@ -81,25 +91,6 @@ All screenshots below are genuine headless Apple Silicon Metal + CoreText render
 | **Drop-in offline adapters (`PYTHONOPTIMIZE=1`)** | **`11 / 11` adapter groups passed** | `candidate-clean`, `index-preserved`, `candidate-dirty`, `policy-validation`, `junit-mapping`, `junit-dtd-rejected`, `privacy-review`, `github-checks`, `git-isolation`, `run-junit`, `cli-gate-dir-e2e` (explicit `if not (...): raise SystemExit(...)` checks survive `-O`) |
 | **Local vs. simulated-CI parity (`PYTHONOPTIMIZE=1`)** | **`3 / 3` parity scenarios passed** | Byte-identical JSON, PR Markdown, exit code, and `report_hash_hex` across clean local env and simulated `CI=true GITHUB_ACTIONS=true GITHUB_WORKFLOW=release-gate`: `stale` exit `3` (`cb0a78a2798e27dc`), `fail` exit `1` (`50b1a98fc36fab06`), `pass` exit `0` (`464d0f0eddadca94`); injected CI Markdown divergence rejected (`exit 1`) |
 | **Native Metal renders (`1280×820@2x`)** | **`6 / 6` PNGs byte-identical on re-render** | `mission_control_fault.png` (`531K`, `128q/202t/132s`, `5360 us` / re-render `3453 us`), `mission_control_recovered.png` (`529K`, `128q/202t/156s`, `2221 us` / re-render `2245 us`), `release_gate_stale_hold.png` (`524K`, `73q/138t/0s`, `2809 us`), `release_gate_current_pass.png` (`443K`, `63q/119t/0s`, `2116 us`), `parity_stale_a_at_b_hold.png` (`506K`, `69q/134t/0s`, `2184 us`), `parity_current_pass.png` (`431K`, `59q/115t/0s`, `2084 us`) |
-
----
-
-## Integrated Companion Demo (`revctx` × `Agent Chaos Lab`)
-
-A standalone MIT-licensed offline companion demo pairs this repository (`46a23f0418ed3b1fa2d5c00318f79c05a7ede936`) with published [`wanony/revctx`](https://github.com/wanony/revctx) (`d9b3874cc6672cd1985351a4347f3a68bf5130b4`) on a purpose-built Python package (`quota-budget-calc`, zero private/client code):
-
-- **Companion repository:** [`wanony/agent-chaos-revctx-demo`](https://github.com/wanony/agent-chaos-revctx-demo) (pinned commit [`44b4951c0f17cf7d2b9cafe93f3c9f9381476b96`](https://github.com/wanony/agent-chaos-revctx-demo/tree/44b4951c0f17cf7d2b9cafe93f3c9f9381476b96))
-- **Walkthrough video (23s, `1920×1080` H.264, `623,873` bytes):** [release `v0.1.0-demo`](https://github.com/wanony/agent-chaos-revctx-demo/releases/tag/v0.1.0-demo) · [direct MP4 download](https://github.com/wanony/agent-chaos-revctx-demo/releases/download/v0.1.0-demo/revctx-agent-chaos-lab-demo-walkthrough.mp4) (`sha256: 71e6fc45a0a61452ce53359af48bea0ce711f6d521b5eb9e264e68bbe0095162`)
-
-| Demo stage | Observed behavior | Exit | `report_hash_hex` |
-| --- | --- | ---: | --- |
-| **1 — Baseline (`Commit A`)** | Genuine `revctx` MCP pinned queries (`resolved_oid == ec37ebf1`, `blob_oid == c1060150`) + `8/8` real `unittest` passes + `scripted-review` fixture | `0` (`ALLOW`) | `9fcb07cdd063cb86` |
-| **2 — Regression (`Commit B`)** | Uncommitted dirty edit excluded from `Commit A` pinned read (`repo_root_mismatch` on linked worktree); `2/10` real test failures on `6d71d768` override stale `Commit A` pass | `1` (`BLOCK`) | `73c5a61974d09da8` |
-| **3a — Stale replay (`Commit C`)** | Actual stale `Commit A` passing receipts replayed against fixed `Commit C` (`c97b514f`, new `blob_oid == 64ec4048`) refused (`WrongRevisionStale`) | `3` (`HOLD`) | `f878eab953d0fef3` |
-| **3b — Unbound XML (`Commit C`)** | Pre-existing `Commit A` XML imported via `from-junit` (no `--repo`) downgraded to `unknown` | `3` (`HOLD`) | `00d0186db9fc003f` |
-| **4 — Fresh run (`Commit C`)** | Execution-bound `10/10` real `unittest` passes on exact `Commit C` (`c97b514f`) + `scripted-review` fixture | `0` (`ALLOW`) | `e090a4d3a38d3305` |
-
-> **Demo caveats & disclosure:** `revctx` MCP queries, stdlib `unittest` runs via `run-junit`, and `chaos.gate` evaluations execute live; `scripted-review` (producer `scripted-fixture`) receipts are **scripted synthetic fixtures** satisfying the two-check demo policy, not independent reviews. This offline example does **not** claim live model agents, production CI, cryptographic security attestation, sandboxing (`allow_ffi: true` and two-snapshot `run-junit` are not sandboxes), or production safety (bounded model checking ≠ production security; Blood `v0.0.24` is early pre-alpha).
 
 ---
 
