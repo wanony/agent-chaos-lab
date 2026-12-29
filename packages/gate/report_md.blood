@@ -1,0 +1,95 @@
+namespace chaos.gate
+
+priv fn markdown_value(value: str) -> str {
+    value.replace("\r", " ").replace("\n", " ")
+        .replace("\\", "\\\\").replace("|", "\\|").replace("`", "\\`")
+        .replace("*", "\\*").replace("_", "\\_").replace("~", "\\~")
+        .replace("[", "\\[").replace("]", "\\]").replace("#", "\\#")
+        .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn markdown_row(cells: Vec<str>) -> str {
+    let row = "|"
+    for cell in cells {
+        row.push(" ${markdown_value(cell)} |")
+    }
+    row.push("\n")
+    row
+}
+
+priv fn markdown_decision(decision: GateDecision) -> str {
+    match decision {
+        .Allow => "ALLOW",
+        .Hold => "HOLD",
+        .Block => "BLOCK",
+    }
+}
+
+priv fn reason_code_name(code: GateReasonCode) -> str {
+    let encoded = std.json.encode(code)
+    encoded[1..encoded.len() - 1].clone()
+}
+
+pub fn render_gate_report_markdown(report: GateReport, title_opt: Option<str>) -> str {
+    let title = match title_opt {
+        .Some(value) if !value.is_empty() => markdown_value(value),
+        _ => "Release Confidence Gate Report",
+    }
+    let markdown = "# $title\n\n"
+    markdown.push("- **Decision:** ${markdown_decision(report.decision)}\n")
+    markdown.push("- **CI Exit Code:** ${report.exit_code}\n")
+    markdown.push("- **Project ID:** ${markdown_value(report.project_id)}\n")
+    markdown.push("- **Candidate Revision:** ${markdown_value(report.candidate_revision)}\n")
+    markdown.push("- **Working Tree Clean:** ${report.working_tree_clean}\n")
+    markdown.push("- **Source Origin:** ${markdown_value(report.source_origin)}\n")
+    markdown.push("- **Schema Version:** ${report.schema_version}\n")
+    markdown.push("- **Report Hash:** ${markdown_value(report.report_hash_hex)}\n")
+
+    let naive = report.naive_baseline
+    markdown.push("\n## Naive Baseline\n\n")
+    markdown.push("- **Result:** ${markdown_value(naive.naive_label)}\n")
+    markdown.push("- **Diverges from Gate:** ${naive.diverges_from_gate}\n")
+    markdown.push("- **Explanation:** ${markdown_value(naive.explanation)}\n")
+
+    markdown.push("\n## Required Checks\n\n")
+    markdown.push("| Check ID | Kind | Candidate | Observed | Status | Producer | Verdict | Receipts (M/E/R) | Primary Reason |\n")
+    markdown.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
+    for check in report.check_observations {
+        markdown.push(markdown_row([
+            check.check_id.clone(), check.kind.clone(), check.candidate_revision.clone(),
+            check.observed_revision.clone(), check.observed_status.clone(), check.producer.clone(),
+            check.verdict.clone(),
+            "${check.matched_receipts}/${check.eligible_receipts}/${check.rejected_receipts}",
+            reason_code_name(check.primary_reason),
+        ]))
+    }
+    if !report.rejected_receipts.is_empty() {
+        markdown.push("\n## Rejected Receipts\n\n")
+        markdown.push("| Code | Receipt ID | Check ID | Observed Rev | Status | Detail |\n")
+        markdown.push("| --- | --- | --- | --- | --- | --- |\n")
+        for receipt in report.rejected_receipts {
+            markdown.push(markdown_row([
+                reason_code_name(receipt.code), receipt.receipt_id.clone(), receipt.check_id.clone(),
+                receipt.observed_revision.clone(), receipt.status.clone(), receipt.detail.clone(),
+            ]))
+        }
+    }
+
+    markdown.push("\n## Decision Reasons\n\n")
+    markdown.push("| Code | Decision | Check ID | Receipt ID | Detail |\n")
+    markdown.push("| --- | --- | --- | --- | --- |\n")
+    for reason in report.reasons {
+        markdown.push(markdown_row([
+            reason_code_name(reason.code), markdown_decision(reason.decision),
+            reason.check_id.clone(), reason.receipt_id.clone(), reason.detail.clone(),
+        ]))
+    }
+
+    markdown.push("\n## Next Action\n\n${markdown_value(report.next_action)}\n")
+    markdown.push("\n## Uncertainty & Non-Attestation Caveats\n\n")
+    for note in report.uncertainty {
+        markdown.push("    ${note.replace("\n", "\n    ")}\n")
+    }
+    markdown.push("\nThis is a local format and policy check only, with no cryptographic attestation or signing. Blood is early pre-alpha.\n")
+    markdown
+}

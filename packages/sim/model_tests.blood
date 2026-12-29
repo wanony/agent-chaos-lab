@@ -1,0 +1,286 @@
+namespace chaos.sim
+
+@derive(Copy, Eq, Ord, Hash, Show)
+enum ProtoWorker { Alpha, Beta }
+
+@derive(Copy, Eq, Ord, Hash)
+enum ProtoStatus { Open, Failed, Verified, Committed }
+
+@derive(Copy, Eq, Ord, Hash)
+struct ProtoState {
+    worker: Option<ProtoWorker> = .None,
+    alpha_lock: bool = false,
+    beta_lock: bool = false,
+    revision: u8 = 0,
+    verified_revision: Option<u8> = .None,
+    committed_revision: Option<u8> = .None,
+    attempt_failed: bool = false,
+    status: ProtoStatus = .Open,
+    attempts: u8 = 0,
+    initial_budget: u8 = 2,
+    budget: u8 = 2,
+    commits: u8 = 0,
+    halted: bool = false,
+    attempts_at_halt: u8 = 0,
+}
+
+@derive(Copy, Show)
+enum ProtoAction {
+    Dispatch(ProtoWorker),
+    AcquireOverlap(ProtoWorker),
+    StaleCommit(ProtoWorker),
+    Crash(ProtoWorker),
+    ReclaimLease,
+    DuplicateCallback,
+    VerifyPass,
+    VerifyFail,
+    Commit(ProtoWorker),
+    ExhaustBudgetHalt,
+    Idle,
+}
+
+@derive(Copy, Eq)
+enum ProtoPolicy { Correct, BrokenOverlap, BrokenStaleCommit, BrokenResurrection }
+
+@derive(Copy)
+struct ChaosProtocolModel {}
+
+@derive(Copy)
+struct BrokenOverlapModel {}
+
+@derive(Copy)
+struct BrokenStaleCommitModel {}
+
+@derive(Copy)
+struct BrokenResurrectionModel {}
+
+priv fn protocol_inits(mut out: Vec<ProtoState>) {
+    out.push(ProtoState { initial_budget: 2, budget: 2 })
+    out.push(ProtoState { initial_budget: 3, budget: 3 })
+}
+
+priv fn owns_lease(s: ProtoState, w: ProtoWorker) -> bool {
+    if w == .Alpha { s.alpha_lock } else { s.beta_lock }
+}
+
+priv fn step_protocol(policy: ProtoPolicy, s: ProtoState, a: ProtoAction) -> Option<ProtoState> {
+    if s.halted { return if a is .Idle { .Some(s) } else { .None } }
+    if s.status == .Committed { return if a is .DuplicateCallback { .Some(s) } else { .None } }
+
+    let next = s
+    let locked = s.alpha_lock || s.beta_lock
+    let may_dispatch = !locked && s.attempts < 2 && s.budget > 0 &&
+        (s.status == .Failed || s.attempts == 0)
+    match a {
+        .Dispatch(w) if may_dispatch => {
+            next.attempts += 1
+            next.budget -= 1
+            next.revision += 1
+            next.worker = .Some(w)
+            next.alpha_lock = w == .Alpha
+            next.beta_lock = w == .Beta
+            next.status = .Open
+            next.attempt_failed = false
+            next.verified_revision = .None
+        },
+        .AcquireOverlap(w) if locked && !owns_lease(s, w) => {
+            if policy == .BrokenOverlap {
+                next.alpha_lock = true
+                next.beta_lock = true
+            }
+        },
+        .StaleCommit(w) if locked && !owns_lease(s, w) && s.status == .Open => {
+            if policy == .BrokenStaleCommit {
+                next.status = .Committed
+                next.commits += 1
+                next.committed_revision = .Some(s.revision - 1)
+                next.alpha_lock = false
+                next.beta_lock = false
+            }
+        },
+        .Crash(w) if owns_lease(s, w) && s.status == .Open => {
+            next.status = .Failed
+            next.attempt_failed = true
+        },
+        .ReclaimLease if locked && s.status == .Failed => {
+            next.alpha_lock = false
+            next.beta_lock = false
+            next.worker = .None
+        },
+        .VerifyPass if locked && (s.status == .Open || (policy == .BrokenResurrection && s.status == .Failed)) => {
+            next.status = .Verified
+            next.verified_revision = .Some(s.revision)
+        },
+        .VerifyFail if locked && s.status == .Open => {
+            next.status = .Failed
+            next.attempt_failed = true
+        },
+        .Commit(w) if owns_lease(s, w) && s.status == .Verified => {
+            next.status = .Committed
+            next.commits += 1
+            next.committed_revision = .Some(s.revision)
+            next.alpha_lock = false
+            next.beta_lock = false
+        },
+        .ExhaustBudgetHalt if !locked && s.status == .Failed && (s.attempts == 2 || s.budget == 0) => {
+            next.halted = true
+            next.attempts_at_halt = s.attempts
+        },
+        _ => return .None,
+    }
+    .Some(next)
+}
+
+priv fn protocol_actions(policy: ProtoPolicy, s: ProtoState, mut out: Vec<ProtoAction>) {
+    let offered: Vec<ProtoAction> = [
+        .Dispatch(.Alpha), .Dispatch(.Beta),
+        .AcquireOverlap(.Alpha), .AcquireOverlap(.Beta),
+        .StaleCommit(.Alpha), .StaleCommit(.Beta),
+        .Crash(.Alpha), .Crash(.Beta),
+        .ReclaimLease, .DuplicateCallback, .VerifyPass, .VerifyFail,
+        .Commit(.Alpha), .Commit(.Beta), .ExhaustBudgetHalt, .Idle,
+    ]
+    for action in offered {
+        if step_protocol(policy, s, action).is_some() { out.push(action) }
+    }
+}
+
+priv fn check_protocol(s: ProtoState, mut broken: Vec<verify.FailureId>) {
+    if s.alpha_lock && s.beta_lock {
+        broken.push(verify.FailureId.invariant("SingleActiveWriter", .Custom("overlap")))
+    }
+    if s.commits > 1 {
+        broken.push(verify.FailureId.invariant("AtMostOneCommitPerTask", .Custom("duplicate")))
+    }
+    if (s.status == .Verified && s.verified_revision != .Some(s.revision)) ||
+        (s.status == .Committed && s.committed_revision != .Some(s.revision)) {
+        broken.push(verify.FailureId.invariant("RejectStaleRevision", .Custom("stale")))
+    }
+    if s.attempt_failed && (s.status == .Verified || s.status == .Committed || s.verified_revision == .Some(s.revision)) {
+        broken.push(verify.FailureId.invariant("FailedNeverVerified", .Custom("resurrected-failed-attempt")))
+    }
+    if (s.status == .Failed && s.verified_revision.is_some()) ||
+        (s.status == .Committed && (s.verified_revision.is_none() || s.verified_revision != s.committed_revision)) {
+        broken.push(verify.FailureId.invariant("FailedNeverVerified", .Custom("unverified")))
+    }
+    if s.attempts > 2 || s.revision > 2 || s.budget > s.initial_budget ||
+        s.attempts.to_u64() + s.budget.to_u64() != s.initial_budget.to_u64() {
+        broken.push(verify.FailureId.invariant("BoundedRetriesAndBudget", .Custom("ledger")))
+    }
+    if s.halted && (s.status != .Failed || s.alpha_lock || s.beta_lock || s.attempts != s.attempts_at_halt) {
+        broken.push(verify.FailureId.invariant("TerminateOnUnrecoverable", .Custom("work-after-halt")))
+    }
+}
+
+impl verify.Model<ProtoState, ProtoAction> for ChaosProtocolModel {
+    fn init(_m: Self, mut out: Vec<ProtoState>) { protocol_inits(mut out) }
+    fn actions(_m: Self, s: ProtoState, mut out: Vec<ProtoAction>) { protocol_actions(.Correct, s, mut out) }
+    fn step(_m: Self, s: ProtoState, a: ProtoAction) -> Option<ProtoState> { step_protocol(.Correct, s, a) }
+    fn check(_m: Self, s: ProtoState, mut broken: Vec<verify.FailureId>) { check_protocol(s, mut broken) }
+}
+
+impl verify.Model<ProtoState, ProtoAction> for BrokenOverlapModel {
+    fn init(_m: Self, mut out: Vec<ProtoState>) { protocol_inits(mut out) }
+    fn actions(_m: Self, s: ProtoState, mut out: Vec<ProtoAction>) { protocol_actions(.BrokenOverlap, s, mut out) }
+    fn step(_m: Self, s: ProtoState, a: ProtoAction) -> Option<ProtoState> { step_protocol(.BrokenOverlap, s, a) }
+    fn check(_m: Self, s: ProtoState, mut broken: Vec<verify.FailureId>) { check_protocol(s, mut broken) }
+}
+
+impl verify.Model<ProtoState, ProtoAction> for BrokenStaleCommitModel {
+    fn init(_m: Self, mut out: Vec<ProtoState>) { protocol_inits(mut out) }
+    fn actions(_m: Self, s: ProtoState, mut out: Vec<ProtoAction>) { protocol_actions(.BrokenStaleCommit, s, mut out) }
+    fn step(_m: Self, s: ProtoState, a: ProtoAction) -> Option<ProtoState> { step_protocol(.BrokenStaleCommit, s, a) }
+    fn check(_m: Self, s: ProtoState, mut broken: Vec<verify.FailureId>) { check_protocol(s, mut broken) }
+}
+
+impl verify.Model<ProtoState, ProtoAction> for BrokenResurrectionModel {
+    fn init(_m: Self, mut out: Vec<ProtoState>) { protocol_inits(mut out) }
+    fn actions(_m: Self, s: ProtoState, mut out: Vec<ProtoAction>) { protocol_actions(.BrokenResurrection, s, mut out) }
+    fn step(_m: Self, s: ProtoState, a: ProtoAction) -> Option<ProtoState> { step_protocol(.BrokenResurrection, s, a) }
+    fn check(_m: Self, s: ProtoState, mut broken: Vec<verify.FailureId>) { check_protocol(s, mut broken) }
+}
+
+impl verify.Named<ProtoAction> for ChaosProtocolModel {
+    fn action_name(_m: Self, action: ProtoAction) -> str { std.text.show(action) }
+}
+
+@derive(Copy)
+enum ProtoPredicate { Terminated }
+
+@derive(Copy, Eq)
+enum ProtoLaw { Advance }
+
+impl verify.Temporal<ProtoState, ProtoAction, ProtoPredicate, ProtoLaw> for ChaosProtocolModel {
+    fn holds(_m: Self, _pred: ProtoPredicate, s: ProtoState) -> bool {
+        s.halted || s.status == .Committed
+    }
+
+    fn law(_m: Self, a: ProtoAction) -> Option<ProtoLaw> {
+        match a {
+            .AcquireOverlap(_) | .StaleCommit(_) | .DuplicateCallback | .Idle => .None,
+            _ => .Some(ProtoLaw.Advance),
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<ProtoPredicate>>, mut fair: Vec<verify.Fairness<ProtoLaw>>) {
+        props.push(.Eventually { pred: .Terminated })
+        fair.push(.Weak { law: .Advance })
+    }
+}
+
+test "model mutation gate catches overlapping leases, stale commits, and resurrection" {
+    let overlap = verify.spec<BrokenOverlapModel, ProtoState, ProtoAction>(BrokenOverlapModel {})
+    let stale = verify.spec<BrokenStaleCommitModel, ProtoState, ProtoAction>(BrokenStaleCommitModel {})
+    let resurrect = verify.spec<BrokenResurrectionModel, ProtoState, ProtoAction>(BrokenResurrectionModel {})
+    let overlaps = overlap.try_explore(.{ name: "broken_overlap", deadlock: true })
+    let stales = stale.try_explore(.{ name: "broken_stale_commit", deadlock: true })
+    let resurrected = resurrect.try_explore(.{ name: "broken_resurrection", deadlock: true })
+    verify.assert_all_break([
+        verify.breaks("BrokenOverlapModel", overlaps.verdict, .{ op: .Some("SingleActiveWriter"), kind: .Some(.Custom("overlap")) }),
+        verify.breaks("BrokenStaleCommitModel", stales.verdict, .{ op: .Some("RejectStaleRevision"), kind: .Some(.Custom("stale")) }),
+        verify.breaks("BrokenResurrectionModel", resurrected.verdict, .{ op: .Some("FailedNeverVerified"), kind: .Some(.Custom("resurrected-failed-attempt")) }),
+    ])
+}
+
+test "exact protocol safety, reachability, and termination under weak fairness" {
+    let sp = verify.spec<ChaosProtocolModel, ProtoState, ProtoAction>(ChaosProtocolModel {})
+    let explored = sp.try_explore(.{ name: "agent_chaos_protocol", deadlock: true })
+    explored.verdict.assert_proved()
+
+    let saw_zero_budget_halt = false
+    let saw_retry_limit_halt = false
+    let saw_committed = false
+    for i in 0..explored.space.states_len() {
+        if explored.space.get_cloned(i) is .Some(s) {
+            if s.halted && s.budget == 0 { saw_zero_budget_halt = true }
+            if s.halted && s.budget > 0 && s.attempts == 2 { saw_retry_limit_halt = true }
+            if s.status == .Committed { saw_committed = true }
+        }
+    }
+    assert saw_zero_budget_halt
+    assert saw_retry_limit_halt
+    assert saw_committed
+
+    if explored.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
+        provide { std.sys.Host } {
+            std.sys.Stdio.write_out("Safety Proved: states=$states edges=$edges depth=$depth zero_budget_halt=true retry_limit_halt=true\n")?
+        }
+    } else { assert false }
+
+    let live = sp.try_liveness(explored.space, .{ name: "agent_chaos_protocol_termination" })
+    live.assert_proved()
+    if live is .Proved { stats: .Graph { states, edges, depth, sccs, fair, .. } } {
+        provide { std.sys.Host } {
+            std.sys.Stdio.write_out("Liveness Proved: states=$states edges=$edges depth=$depth sccs=$sccs fair=$fair\n")?
+        }
+    } else { assert false }
+}
+
+test "termination requires fairness for advancing past rejected callbacks" {
+    let sp = verify.spec<ChaosProtocolModel, ProtoState, ProtoAction>(ChaosProtocolModel {})
+    let space = sp.explore(.{ name: "agent_chaos_protocol", deadlock: true })
+    let props: Vec<verify.Property<ProtoPredicate>> = [.Eventually { pred: .Terminated }]
+    let live = sp.try_liveness_of(space, props, Vec.new<verify.Fairness<ProtoLaw>>(),
+        .{ name: "agent_chaos_protocol_unfair" })
+    assert live is .Violated { .. }
+}

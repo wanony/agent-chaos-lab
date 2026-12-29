@@ -1,0 +1,561 @@
+namespace chaos.app
+
+// Restrained dark charcoal / warm ink Mission Control palette.
+pub fn bg_window() -> ui.Color { ui.Color.srgb(14u8, 16u8, 20u8, 1.0) }
+pub fn bg_panel() -> ui.Color { ui.Color.srgb(21u8, 24u8, 32u8, 1.0) }
+pub fn bg_card() -> ui.Color { ui.Color.srgb(28u8, 32u8, 43u8, 1.0) }
+pub fn bg_card_hover() -> ui.Color { ui.Color.srgb(36u8, 41u8, 55u8, 1.0) }
+pub fn bg_card_active() -> ui.Color { ui.Color.srgb(43u8, 49u8, 66u8, 1.0) }
+pub fn bg_row_selected() -> ui.Color { ui.Color.srgb(34u8, 40u8, 54u8, 1.0) }
+pub fn bg_track() -> ui.Color { ui.Color.srgb(17u8, 20u8, 27u8, 1.0) }
+
+pub fn border_hairline() -> ui.Color { ui.Color.srgb(40u8, 46u8, 61u8, 1.0) }
+pub fn border_subtle() -> ui.Color { ui.Color.srgb(52u8, 60u8, 79u8, 1.0) }
+
+pub fn ink_primary() -> ui.Color { ui.Color.srgb(242u8, 239u8, 233u8, 1.0) }
+pub fn ink_secondary() -> ui.Color { ui.Color.srgb(154u8, 163u8, 178u8, 1.0) }
+pub fn ink_muted() -> ui.Color { ui.Color.srgb(105u8, 115u8, 134u8, 1.0) }
+
+// Semantic accents + low-glare surface tints.
+pub fn accent_warm() -> ui.Color { ui.Color.srgb(230u8, 194u8, 139u8, 1.0) }
+pub fn tint_warm() -> ui.Color { ui.Color.srgb(41u8, 35u8, 24u8, 1.0) }
+pub fn border_warm() -> ui.Color { ui.Color.srgb(89u8, 73u8, 46u8, 1.0) }
+
+pub fn accent_fault() -> ui.Color { ui.Color.srgb(217u8, 67u8, 78u8, 1.0) }
+pub fn tint_fault() -> ui.Color { ui.Color.srgb(44u8, 22u8, 26u8, 1.0) }
+pub fn border_fault() -> ui.Color { ui.Color.srgb(98u8, 38u8, 45u8, 1.0) }
+
+pub fn accent_amber() -> ui.Color { ui.Color.srgb(224u8, 138u8, 60u8, 1.0) }
+pub fn tint_amber() -> ui.Color { ui.Color.srgb(42u8, 31u8, 20u8, 1.0) }
+pub fn border_amber() -> ui.Color { ui.Color.srgb(94u8, 62u8, 34u8, 1.0) }
+
+pub fn accent_mint() -> ui.Color { ui.Color.srgb(57u8, 201u8, 146u8, 1.0) }
+pub fn tint_mint() -> ui.Color { ui.Color.srgb(18u8, 38u8, 32u8, 1.0) }
+pub fn border_mint() -> ui.Color { ui.Color.srgb(35u8, 86u8, 67u8, 1.0) }
+
+@derive(Copy, Eq)
+pub struct ToneColors {
+    pub fg: ui.Color,
+    pub bg: ui.Color,
+    pub border: ui.Color,
+}
+
+pub fn tone_neutral() -> ToneColors {
+    ToneColors { fg: ink_secondary(), bg: bg_card(), border: border_hairline() }
+}
+
+pub fn tone_muted() -> ToneColors {
+    ToneColors { fg: ink_muted(), bg: bg_track(), border: border_hairline() }
+}
+
+pub fn tone_warm() -> ToneColors {
+    ToneColors { fg: accent_warm(), bg: tint_warm(), border: border_warm() }
+}
+
+pub fn tone_fault() -> ToneColors {
+    ToneColors { fg: accent_fault(), bg: tint_fault(), border: border_fault() }
+}
+
+pub fn tone_amber() -> ToneColors {
+    ToneColors { fg: accent_amber(), bg: tint_amber(), border: border_amber() }
+}
+
+pub fn tone_mint() -> ToneColors {
+    ToneColors { fg: accent_mint(), bg: tint_mint(), border: border_mint() }
+}
+
+// Reusable style constructors (interned per frame via v.style(...)).
+pub fn panel_style(pad: ui.Insets) -> ui.Style {
+    ui.Style {
+        bg: .Some(bg_panel()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 8.0,
+        pad,
+        clip_children: true,
+    }
+}
+
+pub fn card_style(pad: ui.Insets, border_col: ui.Color) -> ui.Style {
+    ui.Style {
+        bg: .Some(bg_card()),
+        border: .Some(border_col),
+        border_w: 1.0,
+        radius: 6.0,
+        pad,
+        clip_children: true,
+    }
+}
+
+pub fn tinted_card_style(pad: ui.Insets, tone: ToneColors, radius: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(tone.bg),
+        border: .Some(tone.border),
+        border_w: 1.0,
+        radius,
+        pad,
+        clip_children: true,
+    }
+}
+
+pub fn pill_style(tone: ToneColors, size_pt: f32, pad: ui.Insets) -> ui.Style {
+    ui.Style {
+        bg: .Some(tone.bg),
+        border: .Some(tone.border),
+        border_w: 1.0,
+        radius: 4.0,
+        pad,
+        color: .Some(tone.fg),
+        font: ui.Font.sized(size_pt, ui.FACE_SEMIBOLD),
+    }
+}
+
+pub fn pill_tabular_style(tone: ToneColors, size_pt: f32, pad: ui.Insets) -> ui.Style {
+    ui.Style {
+        bg: .Some(tone.bg),
+        border: .Some(tone.border),
+        border_w: 1.0,
+        radius: 4.0,
+        pad,
+        color: .Some(tone.fg),
+        font: ui.Font.sized(size_pt, ui.FACE_TABULAR_MONO),
+    }
+}
+
+pub fn draw_pill(mut v: ui.View<Msg>, key: str, label: str, tone: ToneColors, size_pt: f32, pad: ui.Insets) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(tone.bg),
+        border: .Some(tone.border),
+        border_w: 1.0,
+        radius: 4.0,
+        pad,
+    })
+    let txt_st = v.style(tabular_style(tone.fg, size_pt))
+    v.row(key, ui.Box { w: .Hug, h: .Hug, align: .Center, style: box_st }) { mut v =>
+        v.text("${key}_t", label, txt_st)
+    }
+}
+
+pub fn control_button_style(active: bool, size_pt: f32, pad: ui.Insets) -> ui.Style {
+    if active {
+        ui.Style {
+            bg: .Some(tint_warm()),
+            hover_bg: .Some(ui.Color.mix_srgb(tint_warm(), accent_warm(), 0.14)),
+            pressed_bg: .Some(ui.Color.mix_srgb(tint_warm(), accent_warm(), 0.22)),
+            border: .Some(accent_warm()),
+            border_w: 1.0,
+            radius: 5.0,
+            pad,
+            color: .Some(ink_primary()),
+            font: ui.Font.aligned(size_pt, ui.FACE_SEMIBOLD, .Center),
+        }
+    } else {
+        ui.Style {
+            bg: .Some(bg_card()),
+            hover_bg: .Some(bg_card_hover()),
+            pressed_bg: .Some(bg_card_active()),
+            border: .Some(border_hairline()),
+            hover_border: .Some(border_subtle()),
+            border_w: 1.0,
+            radius: 5.0,
+            pad,
+            color: .Some(ink_secondary()),
+            hover_color: .Some(ink_primary()),
+            font: ui.Font.aligned(size_pt, ui.FACE_MEDIUM, .Center),
+        }
+    }
+}
+
+pub fn tone_button_style(tone: ToneColors, size_pt: f32, pad: ui.Insets) -> ui.Style {
+    ui.Style {
+        bg: .Some(tone.bg),
+        hover_bg: .Some(ui.Color.mix_srgb(tone.bg, tone.fg, 0.14)),
+        pressed_bg: .Some(ui.Color.mix_srgb(tone.bg, tone.fg, 0.24)),
+        border: .Some(tone.border),
+        hover_border: .Some(tone.fg),
+        border_w: 1.0,
+        radius: 5.0,
+        pad,
+        color: .Some(tone.fg),
+        font: ui.Font.aligned(size_pt, ui.FACE_SEMIBOLD, .Center),
+    }
+}
+
+pub fn text_style(col: ui.Color, size_pt: f32, face: u8) -> ui.Style {
+    ui.Style {
+        color: .Some(col),
+        font: ui.Font.sized(size_pt, face),
+    }
+}
+
+pub fn tabular_style(col: ui.Color, size_pt: f32) -> ui.Style {
+    ui.Style {
+        color: .Some(col),
+        font: ui.Font.sized(size_pt, ui.FACE_TABULAR_MONO),
+    }
+}
+
+pub fn mono_style(col: ui.Color, size_pt: f32) -> ui.Style {
+    ui.Style {
+        color: .Some(col),
+        font: ui.Font.sized(size_pt, ui.FACE_MONO),
+    }
+}
+
+// Domain label & color mappings.
+pub fn scenario_short_label(id: chaos.sim.ScenarioId) -> str {
+    match id {
+        .NormalPass => "Normal",
+        .QuotaExhaustion => "Quota",
+        .DelayedService => "Timeout",
+        .WorkerCrash => "Crash",
+        .DuplicateCompletion => "Dup",
+        .ConflictingWrites => "Conflict",
+        .BudgetExhaustion => "Budget",
+    }
+}
+
+pub fn actor_name(actor: chaos.sim.ActorId) -> str {
+    match actor {
+        .Orchestrator => "Orchestrator",
+        .WorkerAlpha => "Worker Alpha",
+        .WorkerBeta => "Worker Beta",
+        .ReviewerGate => "Reviewer Gate",
+    }
+}
+
+pub fn actor_short(actor: chaos.sim.ActorId) -> str {
+    match actor {
+        .Orchestrator => "Orch",
+        .WorkerAlpha => "Alpha",
+        .WorkerBeta => "Beta",
+        .ReviewerGate => "Gate",
+    }
+}
+
+pub fn actor_role(actor: chaos.sim.ActorId) -> str {
+    match actor {
+        .Orchestrator => "Coordinator",
+        .WorkerAlpha => "Primary Worker",
+        .WorkerBeta => "Failover Worker",
+        .ReviewerGate => "Verification Gate",
+    }
+}
+
+pub fn actor_lane_index(actor: chaos.sim.ActorId) -> u64 {
+    match actor {
+        .Orchestrator => 0,
+        .WorkerAlpha => 1,
+        .WorkerBeta => 2,
+        .ReviewerGate => 3,
+    }
+}
+
+pub fn node_status_label(status: chaos.sim.NodeStatus) -> str {
+    match status {
+        .Idle => "IDLE",
+        .Working => "WORKING",
+        .Faulted => "FAULTED",
+        .Crashed => "CRASHED",
+        .Verifying => "VERIFYING",
+        .Committed => "COMMITTED",
+        .Halted => "HALTED",
+    }
+}
+
+pub fn node_status_tone(status: chaos.sim.NodeStatus) -> ToneColors {
+    match status {
+        .Idle => tone_muted(),
+        .Working => tone_warm(),
+        .Faulted | .Crashed | .Halted => tone_fault(),
+        .Verifying => tone_amber(),
+        .Committed => tone_mint(),
+    }
+}
+
+pub fn edge_status_color(status: chaos.sim.EdgeStatus) -> ui.Color {
+    match status {
+        .Idle => border_hairline(),
+        .Active => accent_warm(),
+        .Faulted => accent_fault(),
+        .Verified => accent_mint(),
+    }
+}
+
+pub fn decision_label(d: chaos.sim.Decision) -> str {
+    match d {
+        .Accepted => "ACCEPTED",
+        .Rejected => "REJECTED",
+        .Observed => "OBSERVED",
+    }
+}
+
+pub fn decision_tone(d: chaos.sim.Decision) -> ToneColors {
+    match d {
+        .Accepted => tone_mint(),
+        .Rejected => tone_fault(),
+        .Observed => tone_warm(),
+    }
+}
+
+pub fn reason_label(r: chaos.sim.ReasonCode) -> str {
+    match r {
+        .Ok => "Ok",
+        .OverlappingActiveWriter => "OverlappingActiveWriter",
+        .DuplicateCommit => "DuplicateCommit",
+        .StaleRevision => "StaleRevision",
+        .UnverifiedWork => "UnverifiedWork",
+        .RetryLimitReached => "RetryLimitReached",
+        .BudgetExhausted => "BudgetExhausted",
+        .QuotaExhausted => "QuotaExhausted",
+        .ServiceTimeout => "ServiceTimeout",
+        .WorkerCrashed => "WorkerCrashed",
+        .FailoverRecovered => "FailoverRecovered",
+        .HaltedNoDispatch => "HaltedNoDispatch",
+    }
+}
+
+pub fn event_kind_label(kind: chaos.sim.EventKind) -> str {
+    match kind {
+        .ScenarioStart => "ScenarioStart",
+        .TaskDispatched => "TaskDispatched",
+        .ScopeLockAcquired => "ScopeLockAcquired",
+        .ScopeLockReleased => "ScopeLockReleased",
+        .FaultQuotaExhausted => "FaultQuotaExhausted",
+        .FaultServiceTimeout => "FaultServiceTimeout",
+        .FaultWorkerCrash => "FaultWorkerCrash",
+        .RetryScheduled => "RetryScheduled",
+        .FailoverAssigned => "FailoverAssigned",
+        .DuplicateCallbackReceived => "DuplicateCallback",
+        .DuplicateSuppressed => "DuplicateSuppressed",
+        .ConflictingWriteAttempt => "ConflictingWrite",
+        .StaleRevisionRejected => "StaleRevisionRejected",
+        .VerificationStarted => "VerificationStarted",
+        .VerificationPassed => "VerificationPassed",
+        .VerificationFailed => "VerificationFailed",
+        .CommitAccepted => "CommitAccepted",
+        .CommitRejected => "CommitRejected",
+        .BudgetExhaustedHalt => "BudgetExhaustedHalt",
+        .ScenarioFinished => "ScenarioFinished",
+    }
+}
+
+pub fn event_marker_glyph(kind: chaos.sim.EventKind) -> str {
+    match kind {
+        .ScenarioStart => "S",
+        .TaskDispatched => "D",
+        .ScopeLockAcquired => "L",
+        .ScopeLockReleased => "U",
+        .FaultQuotaExhausted | .FaultServiceTimeout | .FaultWorkerCrash => "!",
+        .RetryScheduled | .FailoverAssigned => "R",
+        .DuplicateCallbackReceived | .DuplicateSuppressed => "X",
+        .ConflictingWriteAttempt | .StaleRevisionRejected | .CommitRejected => "X",
+        .VerificationStarted => "V",
+        .VerificationPassed => "V",
+        .VerificationFailed => "!",
+        .CommitAccepted => "C",
+        .BudgetExhaustedHalt => "H",
+        .ScenarioFinished => "E",
+    }
+}
+
+pub fn event_tone(kind: chaos.sim.EventKind, decision: chaos.sim.Decision) -> ToneColors {
+    match kind {
+        .TaskDispatched | .ScopeLockAcquired => tone_warm(),
+        .FaultQuotaExhausted | .FaultServiceTimeout | .FaultWorkerCrash | .VerificationFailed | .BudgetExhaustedHalt => tone_fault(),
+        .ConflictingWriteAttempt | .StaleRevisionRejected | .DuplicateSuppressed | .CommitRejected => tone_fault(),
+        .DuplicateCallbackReceived => tone_amber(),
+        .RetryScheduled | .FailoverAssigned => tone_amber(),
+        .VerificationStarted => tone_warm(),
+        .VerificationPassed | .CommitAccepted => tone_mint(),
+        .ScopeLockReleased | .ScenarioStart | .ScenarioFinished => {
+            if decision == .Rejected { tone_fault() } else { tone_neutral() }
+        },
+    }
+}
+
+pub fn has_accepted_failover_through(trace: chaos.sim.SimulationTrace, step: u64) -> bool {
+    if trace.events.is_empty() { return false }
+    let last = std.num.min(step, trace.events.len() - 1)
+    for i in 0..=last {
+        let e = trace.events[i]
+        if e.kind == .FailoverAssigned && e.decision == .Accepted {
+            return true
+        }
+    }
+    false
+}
+
+pub fn outcome_badge_info(
+    snap: chaos.sim.StepSnapshot,
+    terminal: chaos.sim.ScenarioOutcome,
+    has_failover: bool,
+) -> (str, ToneColors) {
+    if snap.halted {
+        return ("HALTED · UNRECOVERABLE", tone_fault())
+    }
+    if snap.finished {
+        return match terminal {
+            .Passed => ("PASSED", tone_mint()),
+            .Recovered => ("RECOVERED", tone_mint()),
+            .HaltedUnrecoverable => ("HALTED · UNRECOVERABLE", tone_fault()),
+        }
+    }
+    if snap.faults_injected > 0 {
+        if snap.retries_scheduled > 0 {
+            if has_failover {
+                ("RECOVERING · FAILOVER", tone_amber())
+            } else {
+                ("RECOVERING · RETRY", tone_amber())
+            }
+        } else {
+            ("FAULT ACTIVE", tone_fault())
+        }
+    } else {
+        ("IN PROGRESS", tone_warm())
+    }
+}
+
+pub fn invariant_short_name(id: chaos.sim.InvariantId) -> str {
+    match id {
+        .SingleActiveWriter => "Single active writer per scope",
+        .AtMostOneCommitPerTask => "At most one commit per task",
+        .RejectStaleRevision => "Reject stale revisions",
+        .FailedNeverVerified => "Failed work never verified",
+        .BoundedRetriesAndBudget => "Bounded retries & budget",
+        .TerminateOnUnrecoverable => "Halt cleanly on unrecoverable",
+    }
+}
+
+pub fn pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+pub fn pad4(n: u64) -> str {
+    if n < 10 {
+        "000$n"
+    } else if n < 100 {
+        "00$n"
+    } else if n < 1000 {
+        "0$n"
+    } else {
+        "$n"
+    }
+}
+
+pub fn slice_utf8_prefix(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0u64 && (s.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    "${s[0u64..end]}"
+}
+
+pub fn truncate_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    if max_bytes <= 2u64 { return slice_utf8_prefix(s, max_bytes) }
+    let prefix = slice_utf8_prefix(s, max_bytes - 2u64)
+    "${prefix}.."
+}
+
+pub fn short_rev(rev: str) -> str {
+    if rev.is_empty() { return "—" }
+    slice_utf8_prefix(rev, 8u64)
+}
+
+pub fn gate_case_short_label(case_id: str, idx: u64) -> str {
+    match case_id {
+        "base_pass" => "Base",
+        "stale_after_change" => "Stale",
+        "current_fail" => "Fail",
+        "current_pass" => "Pass",
+        "edge_duplicate_unknown" => "Edge",
+        "local_candidate" => "Local",
+        _ => "Case ${idx + 1}",
+    }
+}
+
+pub fn gate_decision_label(d: chaos.gate.GateDecision) -> str {
+    match d {
+        .Allow => "ALLOW",
+        .Hold => "HOLD",
+        .Block => "BLOCK",
+    }
+}
+
+pub fn gate_decision_tone(d: chaos.gate.GateDecision) -> ToneColors {
+    match d {
+        .Allow => tone_mint(),
+        .Hold => tone_amber(),
+        .Block => tone_fault(),
+    }
+}
+
+pub fn gate_verdict_tone(verdict: str) -> ToneColors {
+    match verdict {
+        "PASS" => tone_mint(),
+        "FAIL" | "CONFLICT" => tone_fault(),
+        "STALE" | "MISSING" | "DUPLICATE" | "UNKNOWN" | "REJECTED" => tone_amber(),
+        _ => tone_neutral(),
+    }
+}
+
+pub fn gate_origin_tone(origin_label: str) -> ToneColors {
+    if origin_label.starts_with("SIMULATED") {
+        tone_amber()
+    } else {
+        tone_warm()
+    }
+}
+
+pub fn gate_source_tone(source: str) -> ToneColors {
+    if source.starts_with("SIMULATED") {
+        tone_amber()
+    } else {
+        tone_mint()
+    }
+}
+
+pub fn gate_matrix_badge_info(report: chaos.gate.GateReport) -> (str, ToneColors) {
+    let facts = report.observed_facts
+    let has_conflict = report.reasons.any { r => r.code == .ConflictingCheckReceipts }
+    let has_dirty_cand = report.reasons.any { r => r.code == .CandidateDirtyTree }
+    let has_invalid_policy = report.reasons.any { r => r.code == .InvalidCandidatePolicy }
+    if facts.receipts_stale_or_wrong_rev > 0u64 {
+        ("REV MISMATCH DETECTED", tone_fault())
+    } else if has_conflict {
+        ("CONFLICTING CHECK RECEIPTS", tone_fault())
+    } else if facts.checks_failed > 0u64 {
+        ("REQUIRED CHECK FAILED", tone_fault())
+    } else if has_dirty_cand {
+        ("CANDIDATE DIRTY TREE", tone_fault())
+    } else if has_invalid_policy {
+        ("INVALID CANDIDATE POLICY", tone_fault())
+    } else if report.rejected_receipts.is_empty() && report.decision == .Allow {
+        ("ALL RECEIPTS SHA-MATCHED", tone_mint())
+    } else {
+        ("EVIDENCE INCOMPLETE / FLAGGED", tone_amber())
+    }
+}
+
+pub fn gate_reason_code_label(code: chaos.gate.GateReasonCode) -> str {
+    match code {
+        .AllRequiredChecksPassed => "AllRequiredChecksPassed",
+        .CandidateDirtyTree => "CandidateDirtyTree",
+        .MissingRequiredCheck => "MissingRequiredCheck",
+        .CheckFailed => "CheckFailed",
+        .WrongRevisionStale => "WrongRevisionStale",
+        .WrongProjectOrSource => "WrongProjectOrSource",
+        .ReceiptDirtyTree => "ReceiptDirtyTree",
+        .ProducerNotAllowed => "ProducerNotAllowed",
+        .CheckKindMismatch => "CheckKindMismatch",
+        .DuplicateReceiptId => "DuplicateReceiptId",
+        .DuplicateCheckReceipt => "DuplicateCheckReceipt",
+        .ConflictingCheckReceipts => "ConflictingCheckReceipts",
+        .InterruptedOrUnknownStatus => "InterruptedOrUnknownStatus",
+        .UnsupportedSchemaVersion => "UnsupportedSchemaVersion",
+        .MalformedReceipt => "MalformedReceipt",
+        .InvalidCandidatePolicy => "InvalidCandidatePolicy",
+    }
+}

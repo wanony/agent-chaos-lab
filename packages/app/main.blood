@@ -1,0 +1,346 @@
+namespace chaos.app
+
+priv fn bind_shortcuts(s: AppState, mut v: ui.View<Msg>) {
+    let plain = ui.Mods {}
+    v.key(.Tab, plain, .ToggleMode)
+    v.key(.Escape, plain, .Quit)
+    v.key(.Char { ch: 109u32 }, plain, .ToggleReducedMotion)
+    v.key(.Char { ch: 113u32 }, plain, .Quit)
+
+    if s.mode == .ChaosReplay {
+        v.key(.Space, plain, .TogglePlay)
+        v.key(.Right, plain, .StepForward)
+        v.key(.Left, plain, .StepBack)
+
+        // Character shortcuts: r, f, e, d, [, ], 1..7
+        v.key(.Char { ch: 114u32 }, plain, .Reset)
+        v.key(.Char { ch: 102u32 }, plain, .JumpFault)
+        v.key(.Char { ch: 101u32 }, plain, .JumpEnd)
+        v.key(.Char { ch: 100u32 }, plain, .VerifyReplay)
+
+        v.key(.Char { ch: 91u32 }, plain, Msg.BumpSeed { delta: -1 })
+        v.key(.Char { ch: 93u32 }, plain, Msg.BumpSeed { delta: 1 })
+
+        v.key(.Char { ch: 49u32 }, plain, Msg.SelectScenario { id: .NormalPass })
+        v.key(.Char { ch: 50u32 }, plain, Msg.SelectScenario { id: .QuotaExhaustion })
+        v.key(.Char { ch: 51u32 }, plain, Msg.SelectScenario { id: .DelayedService })
+        v.key(.Char { ch: 52u32 }, plain, Msg.SelectScenario { id: .WorkerCrash })
+        v.key(.Char { ch: 53u32 }, plain, Msg.SelectScenario { id: .DuplicateCompletion })
+        v.key(.Char { ch: 54u32 }, plain, Msg.SelectScenario { id: .ConflictingWrites })
+        v.key(.Char { ch: 55u32 }, plain, Msg.SelectScenario { id: .BudgetExhaustion })
+    } else {
+        v.key(.Left, plain, .GatePrevCase)
+        v.key(.Right, plain, .GateNextCase)
+        v.key(.Char { ch: 100u32 }, plain, .ReevaluateGate)
+
+        // Character shortcuts: 1..5
+        v.key(.Char { ch: 49u32 }, plain, Msg.SelectGateCase { index: 0u64 })
+        v.key(.Char { ch: 50u32 }, plain, Msg.SelectGateCase { index: 1u64 })
+        v.key(.Char { ch: 51u32 }, plain, Msg.SelectGateCase { index: 2u64 })
+        v.key(.Char { ch: 52u32 }, plain, Msg.SelectGateCase { index: 3u64 })
+        v.key(.Char { ch: 53u32 }, plain, Msg.SelectGateCase { index: 4u64 })
+    }
+}
+
+priv fn draw_header_bar(s: AppState, mut v: ui.View<Msg>) {
+    let bar_st = v.style(panel_style(ui.Insets.xy(12.0, 6.0)))
+    let title_st = v.style(text_style(ink_primary(), 14.0, ui.FACE_SEMIBOLD))
+
+    let mode_track_st = v.style(ui.Style {
+        bg: .Some(bg_track()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.all(2.0),
+    })
+    let mode_sim_st = v.style(control_button_style(s.mode == .ChaosReplay, 10.0, ui.Insets.xy(7.5, 2.5)))
+    let mode_gate_st = v.style(control_button_style(s.mode == .ReleaseGate, 10.0, ui.Insets.xy(7.5, 2.5)))
+
+    let tab_act_st = v.style(control_button_style(true, 10.5, ui.Insets.xy(8.0, 4.0)))
+    let tab_idle_st = v.style(control_button_style(false, 10.5, ui.Insets.xy(8.0, 4.0)))
+
+    let seed_lbl_st = v.style(text_style(ink_muted(), 9.5, ui.FACE_SEMIBOLD))
+    let bump_btn_st = v.style(control_button_style(false, 11.0, ui.Insets.xy(7.0, 3.0)))
+    let seed_val_st = v.style(ui.Style {
+        bg: .Some(bg_card()),
+        hover_bg: .Some(bg_card_hover()),
+        pressed_bg: .Some(bg_card_active()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets.xy(8.0, 3.5),
+        color: .Some(accent_warm()),
+        font: ui.Font.aligned(10.5, ui.FACE_TABULAR_MONO, .Center),
+    })
+
+    let rm_st = v.style(control_button_style(s.reduced_motion, 9.5, ui.Insets.xy(7.0, 3.5)))
+    let scenarios = chaos.sim.all_scenarios()
+
+    v.row("header_bar", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 44.0 },
+        align: .Center,
+        gap: 8.0,
+        style: bar_st,
+    }) { mut v =>
+        v.row("brand_cluster", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            draw_pill(mut v, "brand_mark", "ACL", tone_warm(), 9.5, ui.Insets.xy(6.0, 2.0))
+            v.text("brand_title", "Agent Chaos Lab", title_st)
+            v.row("mode_switcher", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 2.0, style: mode_track_st }) { mut v =>
+                v.button_styled("mode_btn_sim", "Chaos Replay", mode_sim_st, Msg.SwitchMode { mode: .ChaosReplay })
+                v.button_styled("mode_btn_gate", "Release Gate", mode_gate_st, Msg.SwitchMode { mode: .ReleaseGate })
+            }
+        }
+
+        v.space()
+
+        if s.mode == .ChaosReplay {
+            v.row("scenario_tabs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                for idx in 0..scenarios.len() {
+                    let sc = scenarios[idx]
+                    let is_act = sc == s.scenario
+                    let st = if is_act { tab_act_st } else { tab_idle_st }
+                    v.button_styled("sc_tab_${sc.slug()}", scenario_short_label(sc), st, Msg.SelectScenario { id: sc })
+                }
+            }
+        } else {
+            let tab_limit = std.num.min(s.gate_bundle.cases.len(), 7u64)
+            v.row("gate_case_tabs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                for idx in 0..tab_limit {
+                    let entry = s.gate_bundle.cases[idx]
+                    let is_act = idx == s.gate_case_idx
+                    let st = if is_act { tab_act_st } else { tab_idle_st }
+                    v.button_styled(
+                        "gate_tab_$idx",
+                        gate_case_short_label(entry.case_id, idx),
+                        st,
+                        Msg.SelectGateCase { index: idx },
+                    )
+                }
+            }
+        }
+
+        v.space()
+
+        if s.mode == .ChaosReplay {
+            v.row("seed_rm_cluster", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                v.text("seed_lbl", "SEED", seed_lbl_st)
+                v.button_styled("seed_dec", "-", bump_btn_st, Msg.BumpSeed { delta: -1 })
+                v.button_styled("seed_val", "${s.seed}", seed_val_st, .ResetSeedDefault)
+                v.button_styled("seed_inc", "+", bump_btn_st, Msg.BumpSeed { delta: 1 })
+                v.button_styled("rm_toggle", if s.reduced_motion { "RM: ON" } else { "RM" }, rm_st, .ToggleReducedMotion)
+            }
+        } else {
+            v.row("gate_rm_cluster", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                draw_pill(mut v, "gate_mode_pill", "NON-ATTESTATION GATE", tone_muted(), 8.5, ui.Insets.xy(6.5, 2.0))
+                v.button_styled("rm_toggle", if s.reduced_motion { "RM: ON" } else { "RM" }, rm_st, .ToggleReducedMotion)
+            }
+        }
+    }
+}
+
+priv fn draw_sim_control_strip(s: AppState, snap: chaos.sim.StepSnapshot, mut v: ui.View<Msg>) {
+    let strip_st = v.style(panel_style(ui.Insets.xy(12.0, 5.0)))
+
+    let play_tone = if s.playing { tone_warm() } else { tone_neutral() }
+    let play_st = v.style(if s.playing {
+        tone_button_style(play_tone, 10.5, ui.Insets.xy(10.0, 4.0))
+    } else {
+        control_button_style(false, 10.5, ui.Insets.xy(10.0, 4.0))
+    })
+
+    let step_btn_st = v.style(control_button_style(false, 10.5, ui.Insets.xy(8.0, 4.0)))
+    let fault_btn_st = v.style(tone_button_style(tone_fault(), 10.0, ui.Insets.xy(8.0, 4.0)))
+    let verify_tone = match s.replay_verified {
+        .Some(ok) => if ok { tone_mint() } else { tone_fault() },
+        .None => tone_warm(),
+    }
+    let verify_lbl = match s.replay_verified {
+        .Some(ok) => if ok { "Replay OK" } else { "Replay Err" },
+        .None => "Verify Replay",
+    }
+    let verify_btn_st = v.style(tone_button_style(verify_tone, 10.0, ui.Insets.xy(9.0, 4.0)))
+
+    let count = s.trace.events.len()
+    let cur_disp = if count == 0 { 0u64 } else { std.num.min(s.step, count - 1) + 1u64 }
+    let counter_st = v.style(tabular_style(ink_primary(), 10.5))
+
+    let prog_track_st = v.style(ui.Style {
+        bg: .Some(bg_track()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 3.0,
+        clip_children: true,
+    })
+    let ratio: f32 = if count == 0 {
+        0.0
+    } else {
+        std.num.clamp(cur_disp.to_f32() / count.to_f32(), 0.0, 1.0)
+    }
+    let fill_w: f32 = 134.0 * ratio
+    let fill_col = if snap.halted {
+        accent_fault()
+    } else if snap.finished {
+        accent_mint()
+    } else if snap.faults_injected > 0 && snap.retries_scheduled == 0 {
+        accent_fault()
+    } else {
+        accent_warm()
+    }
+    let prog_fill_st = v.style(ui.Style { bg: .Some(fill_col), radius: 2.0 })
+    let hints_st = v.style(mono_style(ink_muted(), 9.5))
+
+    v.row("control_strip", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 38.0 },
+        align: .Center,
+        gap: 6.0,
+        style: strip_st,
+    }) { mut v =>
+        v.button_box(
+            "btn_play",
+            if s.playing { "Pause" } else { "Play" },
+            .Fixed { pt: 58.0 },
+            .Hug,
+            play_st,
+            .TogglePlay,
+        )
+        v.button_styled("btn_prev", "◀", step_btn_st, .StepBack)
+        v.button_styled("btn_next", "▶", step_btn_st, .StepForward)
+        v.button_styled("btn_reset", "Reset", step_btn_st, .Reset)
+        v.button_styled("btn_fault", "Fault", fault_btn_st, .JumpFault)
+        v.button_styled("btn_end", "End", step_btn_st, .JumpEnd)
+        v.button_styled("btn_verify", verify_lbl, verify_btn_st, .VerifyReplay)
+
+        v.text(
+            "step_counter",
+            "STEP ${pad2(cur_disp)}/${pad2(count)} · T+${pad4(snap.tick_ms)} ms",
+            counter_st,
+        )
+
+        v.row("prog_track", ui.Box {
+            w: .Fixed { pt: 136.0 },
+            h: .Fixed { pt: 6.0 },
+            align: .Center,
+            style: prog_track_st,
+        }) { mut v =>
+            if fill_w > 0.5 {
+                v.rect("prog_fill", ui.Box {
+                    w: .Fixed { pt: fill_w },
+                    h: .Fixed { pt: 4.0 },
+                    style: prog_fill_st,
+                })
+            }
+        }
+
+        v.space()
+
+        v.text(
+            "kbd_hints",
+            "Tab:Mode  Space:Play  ←/→:Step  R:Reset  F:Fault  E:End  D:Verify  1-7:Scen  [/]:Seed",
+            hints_st,
+        )
+    }
+}
+
+priv fn draw_gate_control_strip(s: AppState, mut v: ui.View<Msg>) {
+    let strip_st = v.style(panel_style(ui.Insets.xy(12.0, 5.0)))
+    let nav_btn_st = v.style(control_button_style(false, 10.0, ui.Insets.xy(8.5, 4.0)))
+
+    let (reeval_lbl, reeval_tone) = match s.gate_repeat_verified {
+        .Some(ok) => if ok { ("Hash OK", tone_mint()) } else { ("Hash Err", tone_fault()) },
+        .None => ("Re-Evaluate [D]", tone_warm()),
+    }
+    let reeval_btn_st = v.style(tone_button_style(reeval_tone, 10.0, ui.Insets.xy(9.0, 4.0)))
+
+    let total_cases = s.gate_bundle.cases.len()
+    let (cur_num, case_slug) = if total_cases == 0u64 {
+        (0u64, "none")
+    } else {
+        let clamped = std.num.min(s.gate_case_idx, total_cases - 1)
+        (clamped + 1u64, truncate_text(s.gate_bundle.cases[clamped].case_id, 24u64))
+    }
+    let counter_st = v.style(tabular_style(ink_primary(), 10.0))
+
+    let src_tone = gate_source_tone(s.gate_bundle_source)
+    let hints_st = v.style(mono_style(ink_muted(), 9.0))
+
+    v.row("control_strip", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 38.0 },
+        align: .Center,
+        gap: 6.0,
+        style: strip_st,
+    }) { mut v =>
+        v.button_styled("btn_gate_prev", "Prev [←]", nav_btn_st, .GatePrevCase)
+        v.button_styled("btn_gate_next", "Next [→]", nav_btn_st, .GateNextCase)
+        v.button_styled("btn_gate_reeval", reeval_lbl, reeval_btn_st, .ReevaluateGate)
+
+        v.text("gate_case_counter", "CASE $cur_num/$total_cases · $case_slug", counter_st)
+
+        draw_pill(mut v, "gate_bundle_pill", s.gate_bundle_source, src_tone, 8.5, ui.Insets.xy(6.5, 2.0))
+
+        if s.gate_load_error is .Some(err_msg) {
+            draw_pill(
+                mut v,
+                "gate_load_err_pill",
+                "WARN: ${truncate_text(err_msg, 24u64)}",
+                tone_fault(),
+                8.5,
+                ui.Insets.xy(6.0, 2.0),
+            )
+        }
+
+        v.space()
+
+        v.text(
+            "gate_kbd_hints",
+            "Tab:Mode  ←/→:Case  1-5:Pick  D:Re-Eval  M:RM  Q:Quit",
+            hints_st,
+        )
+    }
+}
+
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style {
+        bg: .Some(bg_window()),
+        pad: ui.Insets.all(12.0),
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: root_st }) { mut v =>
+        bind_shortcuts(s, mut v)
+        draw_header_bar(s, mut v)
+
+        if s.mode == .ChaosReplay {
+            let snap = chaos.sim.snapshot_at(s.trace, s.step)
+            draw_sim_control_strip(s, snap, mut v)
+
+            v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                v.col("left_mission_col", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                    draw_topology_panel(s, snap, mut v)
+                    draw_timeline_panel(s, mut v)
+                    draw_event_inspector(s, snap, mut v)
+                }
+                draw_mission_sidebar(s, snap, mut v)
+            }
+        } else {
+            draw_gate_control_strip(s, mut v)
+
+            v.row("workspace", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                v.col("gate_main_col", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                    draw_gate_compare_panel(s, mut v)
+                    draw_gate_matrix_panel(s, mut v)
+                    draw_gate_reasons_panel(s, mut v)
+                }
+                draw_gate_sidebar(s, mut v)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ui.WindowHost } {
+        let state = parse_startup_state_with_bundle(std.os.args())
+        ui.run("Agent Chaos Lab — Mission Control", 1280.0, 820.0, move state, draw_app, update_state)
+    }
+}

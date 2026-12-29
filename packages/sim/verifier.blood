@@ -1,0 +1,608 @@
+namespace chaos.sim
+
+priv fn invariant_ids() -> Vec<InvariantId> {
+    [
+        InvariantId.SingleActiveWriter,
+        InvariantId.AtMostOneCommitPerTask,
+        InvariantId.RejectStaleRevision,
+        InvariantId.FailedNeverVerified,
+        InvariantId.BoundedRetriesAndBudget,
+        InvariantId.TerminateOnUnrecoverable,
+    ]
+}
+
+priv fn invariant_evidence(id: InvariantId, observations: u64) -> str {
+    if observations == 0 {
+        return "0 relevant events observed; no violations"
+    }
+    match id {
+        .SingleActiveWriter => "$observations lease, conflict, and ownership checks passed",
+        .AtMostOneCommitPerTask => "$observations commit and duplicate-callback checks passed",
+        .RejectStaleRevision => "$observations revision and stale-response checks passed",
+        .FailedNeverVerified => "$observations verification provenance and failure checks passed",
+        .BoundedRetriesAndBudget => "$observations retry, dispatch, and budget ledger checks passed",
+        .TerminateOnUnrecoverable => "$observations structure, halt-boundary, and termination checks passed",
+    }
+}
+
+priv fn record(mut violations: Vec<Violation>, invariant: InvariantId, seq: u64, message: str) {
+    violations.push(Violation { invariant, seq, message: message.clone() })
+}
+
+priv struct TaskLedger {
+    scope: str = "",
+    worker: ActorId = .Orchestrator,
+    revision: u64 = 0,
+    attempt: u64 = 0,
+    dispatched: u64 = 0,
+    retries_scheduled: u64 = 0,
+    pending_retry_attempt: Option<u64> = .None,
+    pending_retry_revision: Option<u64> = .None,
+    pending_retry_worker: Option<ActorId> = .None,
+    verifying: bool = false,
+    failed: bool = false,
+    verified: bool = false,
+    committed: bool = false,
+    lease_released: bool = false,
+}
+
+priv fn matches_planned_task(planned: Vec<Attempt>, task_id: str, scope: str) -> bool {
+    planned.any { p => p.task_id == task_id && p.scope == scope }
+}
+
+priv fn pop_matching_dup(mut pending: Vec<ScopeLockSnapshot>, owner: ActorId, e: TraceEvent) -> bool {
+    for i in 0..pending.len() {
+        if same_lease(pending[i], owner, e) {
+            let next: Vec<ScopeLockSnapshot> = []
+            for j in 0..pending.len() {
+                if j != i { next.push(pending[j].clone()) }
+            }
+            pending = move next
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_worker(actor: ActorId) -> bool {
+    actor == .WorkerAlpha || actor == .WorkerBeta
+}
+
+priv fn same_lease(lock: ScopeLockSnapshot, owner: ActorId, e: TraceEvent) -> bool {
+    lock.scope == e.scope && lock.task_id == e.task_id && lock.owner == owner &&
+        lock.revision == e.revision && lock.attempt == e.attempt
+}
+
+priv fn has_matching_lease(active: Vec<ScopeLockSnapshot>, owner: ActorId, e: TraceEvent) -> bool {
+    active.any { lock => same_lease(lock, owner, e) }
+}
+
+priv fn barred_after_halt(kind: EventKind) -> bool {
+    match kind {
+        .TaskDispatched | .RetryScheduled | .FailoverAssigned | .ScopeLockAcquired |
+        .ScopeLockReleased | .VerificationStarted | .VerificationPassed | .VerificationFailed |
+        .CommitAccepted | .BudgetExhaustedHalt => true,
+        _ => false,
+    }
+}
+
+priv fn has_stale_scope_revision(revisions: Map<str, u64>, scope: str, revision: u64) -> bool {
+    revisions.keys_view().any { seen =>
+        scopes_overlap(seen, scope) && (revisions.lookup(seen) ?? 0) > revision
+    }
+}
+
+pub fn verify_trace(trace: SimulationTrace) -> VerificationReport {
+    let violations: Vec<Violation> = []
+    let active: Vec<ScopeLockSnapshot> = []
+    let pending_dups: Vec<ScopeLockSnapshot> = []
+    let revisions = Map.new<str, u64>()
+    let tasks = Map.new<str, TaskLedger>()
+    let previous_tick: u64 = 0
+    let halted = false
+    let pending_halt_task: Option<str> = .None
+    let planned: Vec<Attempt> = []
+    let plan_budget = trace.budget_limit
+    let plan_max_retries = trace.max_retries
+    let obs_writer: u64 = 0
+    let obs_commit: u64 = 0
+    let obs_stale: u64 = 0
+    let obs_failed: u64 = 0
+    let obs_budget: u64 = 0
+    let obs_term: u64 = 0
+
+    if parse_slug(trace.scenario_id) is .Some(scenario_id) {
+        let plan = scenario_plan(scenario_id)
+        planned = move plan.tasks
+        plan_budget = plan.budget
+        plan_max_retries = plan.max_retries
+        if trace.budget_limit != plan_budget || trace.max_retries != plan_max_retries {
+            obs_budget += 1
+            record(mut violations, .BoundedRetriesAndBudget, 0,
+                "Trace budget_limit or max_retries does not match the scenario plan")
+        }
+    } else {
+        obs_term += 1
+        record(mut violations, .TerminateOnUnrecoverable, 0, "Unknown scenario_id '${trace.scenario_id}'")
+    }
+    let remaining = plan_budget
+    let expected_tasks = planned.len()
+
+    if !trace.simulated || trace.events.is_empty() {
+        obs_term += 1
+        record(mut violations, .TerminateOnUnrecoverable, 0, "Expected a non-empty simulated trace")
+    }
+
+    for index in 0..trace.events.len() {
+        let e = trace.events[index]
+        let accepted = e.decision == .Accepted
+        let seq = e.seq
+        obs_term += 1
+        if !e.simulated || seq != index || e.tick_ms < previous_tick || e.detail.is_empty() {
+            record(mut violations, .TerminateOnUnrecoverable, seq, "Invalid simulated flag, sequence, clock, or detail")
+        }
+        if (index == 0) != (e.kind == .ScenarioStart) ||
+            (index == trace.events.len() - 1) != (e.kind == .ScenarioFinished) {
+            record(mut violations, .TerminateOnUnrecoverable, seq, "Expected one start and one final finish event")
+        }
+        previous_tick = e.tick_ms
+
+        if halted && barred_after_halt(e.kind) {
+            record(mut violations, .TerminateOnUnrecoverable, seq, "Progress recorded after the halt")
+        }
+        if !halted {
+            if pending_halt_task is .Some(halt_tid) {
+                let allowed_cleanup = (e.kind == .ScopeLockReleased && e.task_id == halt_tid) ||
+                    e.kind == .BudgetExhaustedHalt
+                if !allowed_cleanup && barred_after_halt(e.kind) {
+                    record(mut violations, .TerminateOnUnrecoverable, seq,
+                        "Work continued after task '$halt_tid' became unrecoverable")
+                }
+            }
+        }
+
+        let task = tasks.lookup(e.task_id) ?? TaskLedger {}
+        if accepted && e.kind == .RetryScheduled {
+            obs_budget += 1
+            obs_stale += 1
+            if (active.any { lock => lock.task_id == e.task_id }) {
+                obs_writer += 1
+                record(mut violations, .SingleActiveWriter, seq,
+                    "Retry scheduled before failed attempt lease was released")
+            }
+            if e.actor != .Orchestrator || !is_worker(e.target) || e.task_id.is_empty() ||
+                task.dispatched == 0 || !task.failed || task.committed ||
+                task.retries_scheduled >= plan_max_retries || remaining == 0 ||
+                task.pending_retry_attempt.is_some() || e.attempt != task.dispatched + 1 ||
+                e.revision <= task.revision || e.scope != task.scope {
+                record(mut violations, .BoundedRetriesAndBudget, seq,
+                    "Scheduled retry violated retry limit, budget, authority, or revision order")
+            } else {
+                task.retries_scheduled += 1
+                task.pending_retry_attempt = .Some(e.attempt)
+                task.pending_retry_revision = .Some(e.revision)
+                task.pending_retry_worker = .Some(e.target)
+            }
+        } else if e.kind == .RetryScheduled {
+            obs_budget += 1
+            if e.decision != .Rejected {
+                record(mut violations, .BoundedRetriesAndBudget, seq, "RetryScheduled must be Accepted or Rejected")
+            }
+        }
+
+        if e.kind == .FailoverAssigned {
+            obs_budget += 1
+            if !accepted || e.actor != .Orchestrator ||
+                e.scope != task.scope ||
+                task.pending_retry_attempt != .Some(e.attempt) ||
+                task.pending_retry_revision != .Some(e.revision) ||
+                task.pending_retry_worker != .Some(e.target) ||
+                e.target == task.worker {
+                record(mut violations, .BoundedRetriesAndBudget, seq,
+                    "Failover assignment lacked Accepted decision, matching pending tuple, scope, or distinct worker")
+            }
+        }
+
+        if accepted && e.kind == .TaskDispatched {
+            obs_budget += 1
+            if (active.any { lock => lock.task_id == e.task_id || scopes_overlap(lock.scope, e.scope) }) {
+                obs_writer += 1
+                record(mut violations, .SingleActiveWriter, seq,
+                    "Dispatched attempt while an active lease remained for this task or overlapping scope")
+            }
+            if e.actor != .Orchestrator || !is_worker(e.target) || e.task_id.is_empty() ||
+                remaining == 0 || task.dispatched > plan_max_retries || e.attempt != task.dispatched + 1 {
+                record(mut violations, .BoundedRetriesAndBudget, seq, "Dispatch exceeded the cap or used an invalid attempt number")
+            }
+            if !planned.is_empty() && !matches_planned_task(planned, e.task_id, e.scope) {
+                obs_term += 1
+                record(mut violations, .TerminateOnUnrecoverable, seq,
+                    "Dispatched task '${e.task_id}' on scope '${e.scope}' is not part of the scenario plan")
+            }
+            if remaining > 0 { remaining -= 1 }
+            if task.dispatched > 0 {
+                obs_stale += 1
+                let matched_retry = task.pending_retry_attempt == .Some(e.attempt) &&
+                    task.pending_retry_revision == .Some(e.revision) &&
+                    task.pending_retry_worker == .Some(e.target)
+                if !matched_retry || e.revision <= task.revision || e.scope != task.scope {
+                    record(mut violations, .RejectStaleRevision, seq,
+                        "Retry dispatch did not match the pending scheduled retry revision, scope, or worker")
+                }
+                task.pending_retry_attempt = .None
+                task.pending_retry_revision = .None
+                task.pending_retry_worker = .None
+            } else if task.pending_retry_attempt.is_some() {
+                obs_budget += 1
+                record(mut violations, .BoundedRetriesAndBudget, seq, "Unexpected pending retry before initial dispatch")
+            }
+            task.dispatched += 1
+            task.scope = e.scope.clone()
+            task.worker = e.target
+            task.revision = e.revision
+            task.attempt = e.attempt
+            task.verifying = false
+            task.verified = false
+            task.failed = false
+            task.lease_released = false
+            let current = revisions.lookup(e.scope) ?? 0
+            revisions.insert(e.scope.clone(), std.num.max(current, e.revision))
+        }
+
+        obs_budget += 1
+        if e.budget_remaining != remaining || remaining > plan_budget {
+            record(mut violations, .BoundedRetriesAndBudget, seq, "Reported budget differs from the accepted-dispatch ledger")
+        }
+
+        if accepted && e.kind == .ScopeLockAcquired {
+            obs_writer += 1
+            if e.actor != task.worker || e.target != .Orchestrator || task.dispatched == 0 ||
+                task.failed || task.committed || task.lease_released || task.scope != e.scope ||
+                task.revision != e.revision || task.attempt != e.attempt {
+                record(mut violations, .SingleActiveWriter, seq,
+                    "Write lease acquisition did not match an active dispatched attempt")
+            }
+            if (active.any { lock => scopes_overlap(lock.scope, e.scope) }) {
+                record(mut violations, .SingleActiveWriter, seq, "Accepted a second active write lease on an overlapping scope")
+            }
+            active.push(ScopeLockSnapshot {
+                scope: e.scope.clone(), task_id: e.task_id.clone(), owner: e.actor, revision: e.revision, attempt: e.attempt,
+            })
+            let current = revisions.lookup(e.scope) ?? 0
+            revisions.insert(e.scope.clone(), std.num.max(current, e.revision))
+        }
+        if accepted && e.kind == .ScopeLockReleased {
+            obs_writer += 1
+            if e.actor != .Orchestrator || !has_matching_lease(active, e.target, e) {
+                record(mut violations, .SingleActiveWriter, seq, "Released a lease that was never acquired, already released, or unauthorized")
+            } else if !task.failed && !task.committed {
+                record(mut violations, .SingleActiveWriter, seq, "Released lease prematurely while attempt was still live")
+            }
+            active = active.filter { lock => !same_lease(lock, e.target, e) }
+            task.lease_released = true
+            task.verifying = false
+            if !task.committed { task.verified = false }
+        }
+        if e.kind == .ConflictingWriteAttempt {
+            obs_writer += 1
+            if e.decision != .Rejected {
+                record(mut violations, .SingleActiveWriter, seq, "Overlapping write attempt was not explicitly rejected")
+            }
+        }
+
+        if e.kind == .StaleRevisionRejected {
+            obs_stale += 1
+            if e.decision != .Rejected {
+                record(mut violations, .RejectStaleRevision, seq, "Stale response was not rejected")
+            }
+        }
+        if e.kind == .DuplicateCallbackReceived {
+            obs_commit += 1
+            if e.decision != .Observed || !is_worker(e.actor) || e.target != .Orchestrator {
+                record(mut violations, .AtMostOneCommitPerTask, seq,
+                    "Duplicate callback must be observed from a worker targeting the orchestrator")
+            }
+            pending_dups.push(ScopeLockSnapshot {
+                owner: e.actor, scope: e.scope.clone(), task_id: e.task_id.clone(),
+                revision: e.revision, attempt: e.attempt,
+            })
+        }
+        if e.kind == .DuplicateSuppressed {
+            obs_commit += 1
+            if e.decision != .Rejected || e.actor != .Orchestrator {
+                record(mut violations, .AtMostOneCommitPerTask, seq, "Duplicate commit attempt was not rejected by the orchestrator")
+            } else if !pop_matching_dup(mut pending_dups, e.target, e) {
+                record(mut violations, .AtMostOneCommitPerTask, seq,
+                    "Suppressed a duplicate without a matching callback tuple")
+            }
+        }
+        if e.kind == .CommitRejected {
+            obs_commit += 1
+            if e.decision != .Rejected {
+                obs_failed += 1
+                record(mut violations, .FailedNeverVerified, seq, "CommitRejected must carry a Rejected decision")
+                if task.committed || e.reason == .DuplicateCommit {
+                    record(mut violations, .AtMostOneCommitPerTask, seq, "Duplicate commit attempt was not rejected")
+                }
+            } else if e.reason == .DuplicateCommit {
+                if e.actor != .Orchestrator || !pop_matching_dup(mut pending_dups, e.target, e) {
+                    record(mut violations, .AtMostOneCommitPerTask, seq,
+                        "Duplicate commit rejection lacked orchestrator provenance or matching callback tuple")
+                }
+            }
+        }
+
+        if e.kind == .FaultQuotaExhausted || e.kind == .FaultServiceTimeout || e.kind == .FaultWorkerCrash {
+            obs_failed += 1
+            let valid_fault = !halted && pending_halt_task.is_none() &&
+                e.decision == .Observed && e.actor == task.worker && e.target == .Orchestrator &&
+                task.dispatched > 0 && !task.failed && !task.committed && !task.verifying && !task.verified &&
+                task.scope == e.scope && task.revision == e.revision && task.attempt == e.attempt &&
+                has_matching_lease(active, task.worker, e)
+            if !valid_fault {
+                record(mut violations, .FailedNeverVerified, seq,
+                    "Worker fault lacked valid actor, target, decision, live attempt, or active write lease")
+            } else {
+                task.failed = true
+                task.verified = false
+                task.verifying = false
+                if remaining == 0 || task.dispatched > plan_max_retries {
+                    pending_halt_task = .Some(e.task_id.clone())
+                }
+            }
+        }
+
+        if e.kind == .VerificationStarted {
+            obs_failed += 1
+            obs_writer += 1
+            if e.decision != .Rejected {
+                let valid_start = !halted && task.dispatched > 0 && !task.failed && !task.committed &&
+                    !task.verifying && !task.verified &&
+                    e.actor == task.worker && e.target == .ReviewerGate &&
+                    task.scope == e.scope && task.revision == e.revision && task.attempt == e.attempt &&
+                    has_matching_lease(active, task.worker, e)
+                if !valid_start {
+                    record(mut violations, .FailedNeverVerified, seq,
+                        "Verification start lacked authority, active write lease, or a valid live attempt")
+                } else {
+                    task.verifying = true
+                }
+            }
+        }
+        if e.kind == .VerificationFailed {
+            obs_failed += 1
+            let valid_vfail = !halted && pending_halt_task.is_none() &&
+                e.decision == .Rejected && e.actor == .ReviewerGate && e.target == task.worker &&
+                task.verifying && !task.failed && !task.committed &&
+                task.scope == e.scope && task.revision == e.revision && task.attempt == e.attempt &&
+                has_matching_lease(active, task.worker, e)
+            if !valid_vfail {
+                record(mut violations, .FailedNeverVerified, seq,
+                    "VerificationFailed lacked active review, Reviewer Gate provenance, Rejected decision, or active write lease")
+            } else {
+                task.failed = true
+                task.verified = false
+                task.verifying = false
+                if remaining == 0 || task.dispatched > plan_max_retries {
+                    pending_halt_task = .Some(e.task_id.clone())
+                }
+            }
+        }
+
+        if e.kind == .VerificationPassed || e.kind == .CommitAccepted {
+            obs_stale += 1
+            obs_failed += 1
+            obs_writer += 1
+            if e.kind == .CommitAccepted { obs_commit += 1 }
+            let stale_scope = has_stale_scope_revision(revisions, e.scope, e.revision)
+            if task.dispatched == 0 || task.revision != e.revision || task.scope != e.scope || stale_scope {
+                record(mut violations, .RejectStaleRevision, seq, "Accepted a result outside the current task/scope revision")
+            }
+            let owns_lease = has_matching_lease(active, task.worker, e)
+            if !owns_lease {
+                record(mut violations, .SingleActiveWriter, seq,
+                    "Accepted verification or commit without owning the matching active write lease")
+            }
+            if !accepted {
+                record(mut violations, .FailedNeverVerified, seq, "VerificationPassed or CommitAccepted lacked an accepted decision")
+            }
+            let valid_role = if e.kind == .VerificationPassed {
+                e.actor == .ReviewerGate && e.target == task.worker
+            } else {
+                e.actor == .Orchestrator && e.target == task.worker
+            }
+            let valid_stage = if e.kind == .VerificationPassed {
+                task.verifying
+            } else {
+                !task.verifying && task.verified
+            }
+            let valid_attempt = accepted && valid_role && valid_stage && owns_lease &&
+                task.dispatched > 0 && task.revision == e.revision && task.scope == e.scope &&
+                task.attempt == e.attempt && !task.failed && !halted
+            if !valid_attempt {
+                record(mut violations, .FailedNeverVerified, seq,
+                    "Accepted a failed, unverified, unauthorized, superseded, or halted attempt")
+            }
+            if e.kind == .VerificationPassed {
+                task.verifying = false
+                task.verified = valid_attempt && !stale_scope
+            } else if accepted {
+                if task.committed || e.reason == .DuplicateCommit {
+                    record(mut violations, .AtMostOneCommitPerTask, seq, "Accepted more than one commit for this task")
+                }
+                task.committed = true
+            }
+        }
+
+        if e.kind == .BudgetExhaustedHalt {
+            obs_term += 1
+            obs_budget += 1
+            let valid_reason = (remaining == 0 && e.reason == .BudgetExhausted) ||
+                (task.dispatched > plan_max_retries && e.reason == .RetryLimitReached)
+            let matches_pending = pending_halt_task == .Some(e.task_id.clone())
+            let matches_attempt = e.target == task.worker && e.scope == task.scope &&
+                e.revision == task.revision && e.attempt == task.attempt
+            if !accepted || e.actor != .Orchestrator || halted || !active.is_empty() ||
+                task.dispatched == 0 || !task.failed || task.committed ||
+                !matches_pending || !matches_attempt || !valid_reason {
+                record(mut violations, .TerminateOnUnrecoverable, seq,
+                    "BudgetExhaustedHalt lacked Accepted decision, authority, empty leases, pending failed attempt tuple, or exhaustion cause")
+            }
+            if accepted && !halted {
+                halted = true
+                pending_halt_task = .None
+            }
+        }
+
+        if !e.task_id.is_empty() { tasks.insert(e.task_id.clone(), move task) }
+    }
+
+    if !active.is_empty() {
+        obs_writer += 1
+        record(mut violations, .SingleActiveWriter, trace.events.len() - 1, "Finished with active write leases")
+    }
+
+    let dispatched_tasks: u64 = 0
+    let committed_tasks: u64 = 0
+    let unresolved_tasks: u64 = 0
+    let last_seq = if trace.events.is_empty() { 0 } else { trace.events.len() - 1 }
+    if !pending_dups.is_empty() {
+        obs_commit += 1
+        record(mut violations, .AtMostOneCommitPerTask, last_seq,
+            "One or more duplicate callbacks were never rejected or suppressed with a matching tuple")
+    }
+    for task_id in tasks.keys_view() {
+        let t = tasks.lookup(task_id) ?? TaskLedger {}
+        if t.dispatched > 0 { dispatched_tasks += 1 }
+        if t.committed { committed_tasks += 1 }
+        if t.dispatched > 0 && !t.committed { unresolved_tasks += 1 }
+        if t.pending_retry_attempt.is_some() && !halted {
+            obs_budget += 1
+            record(mut violations, .BoundedRetriesAndBudget, last_seq,
+                "Scheduled retry for task '$task_id' was never dispatched before termination")
+        }
+    }
+    if !halted {
+        let all_planned_committed = !planned.is_empty() && planned.all { p =>
+            if tasks.lookup(p.task_id) is .Some(t) {
+                t.committed && t.scope == p.scope
+            } else {
+                false
+            }
+        }
+        if !all_planned_committed || committed_tasks != expected_tasks ||
+            dispatched_tasks != expected_tasks || unresolved_tasks > 0 {
+            record(mut violations, .TerminateOnUnrecoverable, last_seq,
+                "Trace ended without halting and without completing all planned scenario tasks")
+        }
+    } else if committed_tasks >= expected_tasks {
+        record(mut violations, .TerminateOnUnrecoverable, last_seq,
+            "Trace halted even though all planned scenario tasks had committed")
+    }
+
+    let checks: Vec<InvariantCheck> = []
+    for id in invariant_ids() {
+        let observations = match id {
+            .SingleActiveWriter => obs_writer,
+            .AtMostOneCommitPerTask => obs_commit,
+            .RejectStaleRevision => obs_stale,
+            .FailedNeverVerified => obs_failed,
+            .BoundedRetriesAndBudget => obs_budget,
+            .TerminateOnUnrecoverable => obs_term,
+        }
+        let first = violations.find { v => v.invariant == id }
+        let passed = first.is_none()
+        let note = if first is .Some(v) {
+            "Event ${v.seq}: ${v.message}"
+        } else {
+            invariant_evidence(id, observations)
+        }
+        checks.push(InvariantCheck {
+            id, name: std.text.show(id), passed, observations, evidence: move note,
+        })
+    }
+    VerificationReport {
+        all_passed: violations.is_empty(), invariants_checked: checks.len(), checks: move checks,
+        violations: move violations, verifier_note: "Independent checks of the recorded synthetic event sequence",
+    }
+}
+
+priv fn event_index(trace: SimulationTrace, kind: EventKind) -> u64 {
+    for index in 0..trace.events.len() {
+        if trace.events[index].kind == kind { return index }
+    }
+    trace.events.len()
+}
+
+priv fn insert_event(mut events: Vec<TraceEvent>, at: u64, move event: TraceEvent) {
+    let prefix = events.slice(0, at)
+    event.seq = at
+    prefix.push(move event)
+    for index in at..events.len() {
+        let e = events[index].clone()
+        e.seq += 1
+        prefix.push(move e)
+    }
+    events = move prefix
+}
+
+pub fn planted_violation_traces() -> Vec<(InvariantId, SimulationTrace)> {
+    let overlap = run_simulation(.ConflictingWrites, 311)
+    let conflict = event_index(overlap, .ConflictingWriteAttempt)
+    overlap.events[conflict].decision = .Accepted
+
+    let duplicate = run_simulation(.NormalPass, 42)
+    let commit = event_index(duplicate, .CommitAccepted)
+    let copy = duplicate.events[commit].clone()
+    insert_event(mut duplicate.events, commit + 1, move copy)
+
+    let stale = run_simulation(.DelayedService, 108)
+    let stale_commit = event_index(stale, .CommitAccepted)
+    stale.events[stale_commit].revision = 0
+
+    let failed = run_simulation(.NormalPass, 42)
+    let verification = event_index(failed, .VerificationPassed)
+    failed.events[verification].kind = .VerificationFailed
+    failed.events[verification].decision = .Rejected
+
+    let budget = run_simulation(.BudgetExhaustion, 509)
+    let halt_at = event_index(budget, .BudgetExhaustedHalt)
+    let extra = budget.events[event_index(budget, .TaskDispatched)].clone()
+    extra.attempt = 3
+    extra.revision = 2
+    extra.budget_remaining = 0
+    extra.detail = "Planted over-budget dispatch"
+    insert_event(mut budget.events, halt_at, move extra)
+
+    let halted = run_simulation(.BudgetExhaustion, 509)
+    let finish = halted.events.len() - 1
+    let after = halted.events[finish].clone()
+    after.kind = .RetryScheduled
+    after.decision = .Accepted
+    after.detail = "Planted retry after halt"
+    insert_event(mut halted.events, finish, move after)
+
+    [
+        (InvariantId.SingleActiveWriter, move overlap),
+        (InvariantId.AtMostOneCommitPerTask, move duplicate),
+        (InvariantId.RejectStaleRevision, move stale),
+        (InvariantId.FailedNeverVerified, move failed),
+        (InvariantId.BoundedRetriesAndBudget, move budget),
+        (InvariantId.TerminateOnUnrecoverable, move halted),
+    ]
+}
+
+pub fn check_all_planted_violations() -> Vec<(InvariantId, bool, str)> {
+    let results: Vec<(InvariantId, bool, str)> = []
+    for entry in planted_violation_traces() {
+        let (id, trace) = entry
+        let report = verify_trace(trace)
+        let found = report.violations.find { v => v.invariant == id }
+        if found is .Some(v) {
+            results.push((id, !report.all_passed, "event ${v.seq}: ${v.message}"))
+        } else {
+            results.push((id, false, "Expected invariant violation was missed"))
+        }
+    }
+    move results
+}

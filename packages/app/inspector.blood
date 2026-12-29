@@ -1,0 +1,446 @@
+namespace chaos.app
+
+priv fn selected_event_index(s: AppState) -> u64 {
+    for i in 0..s.trace.events.len() {
+        if s.trace.events[i].seq == s.selected_seq {
+            return i
+        }
+    }
+    if s.trace.events.is_empty() { 0u64 } else { std.num.min(s.step, s.trace.events.len() - 1) }
+}
+
+priv fn draw_kv_pair(mut v: ui.View<Msg>, key_prefix: str, k: str, val: str, val_col: ui.Color) {
+    let k_st = v.style(text_style(ink_muted(), 9.0, ui.FACE_SEMIBOLD))
+    let v_st = v.style(tabular_style(val_col, 10.5))
+    v.row("${key_prefix}_kv", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        v.text("${key_prefix}_k", k, k_st)
+        v.text("${key_prefix}_v", val, v_st)
+    }
+}
+
+pub fn draw_event_inspector(s: AppState, snap: chaos.sim.StepSnapshot, mut v: ui.View<Msg>) {
+    let panel_st = v.style(panel_style(ui.Insets.xy(14.0, 9.0)))
+    let hdr_st = v.style(text_style(ink_primary(), 11.0, ui.FACE_SEMIBOLD))
+
+    if s.trace.events.is_empty() {
+        v.col("inspector_empty", ui.Box { w: .Fill, h: .Fill, style: panel_st }) { mut v =>
+            v.text("empty_lbl", "DETERMINISTIC EVENT INSPECTOR — no events", hdr_st)
+        }
+        return
+    }
+
+    let ev_idx = selected_event_index(s)
+    let ev = s.trace.events[ev_idx]
+    let dec_tone = decision_tone(ev.decision)
+
+    let route_st = v.style(tabular_style(accent_warm(), 10.5))
+    let reason_tone = if ev.reason == .Ok { tone_neutral() } else { dec_tone }
+    let task_disp = if ev.task_id.is_empty() { "-" } else { ev.task_id }
+    let scope_disp = if ev.scope.is_empty() { "-" } else { ev.scope }
+
+    let detail_card_st = v.style(card_style(ui.Insets.xy(10.0, 6.0), dec_tone.border))
+    let why_lbl_st = v.style(text_style(ink_muted(), 9.5, ui.FACE_SEMIBOLD))
+    let why_txt_st = v.style(text_style(ink_primary(), 11.0, ui.FACE_REGULAR))
+
+    let tbl_hdr_st = v.style(tabular_style(ink_muted(), 9.0))
+    let scroll_box_st = v.style(ui.Style {
+        bg: .Some(bg_track()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets.xy(4.0, 4.0),
+        clip_children: true,
+    })
+
+    let row_sel_st = v.style(ui.Style {
+        bg: .Some(bg_row_selected()),
+        hover_bg: .Some(bg_card_active()),
+        border: .Some(border_warm()),
+        border_w: 1.0,
+        radius: 4.0,
+        pad: ui.Insets.xy(6.0, 0.0),
+    })
+    let row_norm_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(bg_card()),
+        radius: 4.0,
+        pad: ui.Insets.xy(6.0, 0.0),
+    })
+
+    let col_seq_st = v.style(tabular_style(ink_secondary(), 9.5))
+    let col_seq_sel_st = v.style(tabular_style(accent_warm(), 9.5))
+    let col_tick_st = v.style(tabular_style(ink_muted(), 9.5))
+    let col_kind_st = v.style(mono_style(ink_primary(), 9.5))
+    let col_actor_st = v.style(mono_style(ink_secondary(), 9.5))
+    let col_scope_st = v.style(tabular_style(ink_muted(), 9.5))
+
+    let dot_acc_st = v.style(ui.Style { bg: .Some(accent_mint()), radius: 3.5 })
+    let dot_rej_st = v.style(ui.Style { bg: .Some(accent_fault()), radius: 3.5 })
+    let dot_obs_st = v.style(ui.Style { bg: .Some(accent_warm()), radius: 3.5 })
+
+    let txt_acc_st = v.style(tabular_style(accent_mint(), 9.0))
+    let txt_rej_st = v.style(tabular_style(accent_fault(), 9.0))
+    let txt_obs_st = v.style(tabular_style(accent_warm(), 9.0))
+
+    v.col("inspector_panel", ui.Box { w: .Fill, h: .Fill, gap: 5.0, style: panel_st }) { mut v =>
+        v.row("insp_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("insp_title", "EVENT INSPECTOR", hdr_st)
+            v.text(
+                "insp_route",
+                "SEQ #${pad2(ev.seq)}  ·  T+${pad4(ev.tick_ms)} ms  ·  ${actor_name(ev.actor)} -> ${actor_name(ev.target)}",
+                route_st,
+            )
+            v.space()
+            draw_pill(mut v, "insp_decision", decision_label(ev.decision), dec_tone, 9.0, ui.Insets.xy(7.0, 2.0))
+            draw_pill(mut v, "insp_reason", "REASON: ${reason_label(ev.reason)}", reason_tone, 9.0, ui.Insets.xy(7.0, 2.0))
+        }
+
+        v.col("insp_detail_card", ui.Box { w: .Fill, h: .Fixed { pt: 58.0 }, justify: .SpaceBetween, style: detail_card_st }) { mut v =>
+            v.row("insp_fields", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                draw_kv_pair(mut v, "f_kind", "KIND", event_kind_label(ev.kind), ink_primary())
+                draw_kv_pair(mut v, "f_task", "TASK", task_disp, accent_warm())
+                draw_kv_pair(mut v, "f_scope", "SCOPE", scope_disp, ink_primary())
+                draw_kv_pair(mut v, "f_rev", "REV", "r${ev.revision}", ink_primary())
+                draw_kv_pair(mut v, "f_att", "ATTEMPT", "#${ev.attempt}", ink_primary())
+                draw_kv_pair(mut v, "f_bud", "BUDGET REM", "${ev.budget_remaining}/${snap.budget_initial}", ink_primary())
+                draw_kv_pair(mut v, "f_sim", "SIMULATED", if ev.simulated { "true" } else { "false" }, accent_warm())
+            }
+            v.row("insp_why_row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.text("why_lbl", "DETAIL", why_lbl_st)
+                v.text("why_val", ev.detail, why_txt_st)
+            }
+        }
+
+        let total_ev = s.trace.events.len()
+        let win_start = if total_ev <= 5u64 || s.step <= 2u64 {
+            0u64
+        } else if s.step + 2u64 >= total_ev {
+            total_ev - 5u64
+        } else {
+            s.step - 2u64
+        }
+        let win_end = std.num.min(win_start + 5u64, total_ev)
+        let range_txt = if total_ev == 0u64 {
+            "0/0"
+        } else {
+            "Rows ${win_start + 1}-${win_end}/${total_ev}"
+        }
+
+        v.row("insp_tbl_hdr", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 15.0 },
+            align: .Center,
+            gap: 8.0,
+            pad: ui.Insets.xy(10.0, 0.0),
+        }) { mut v =>
+            v.text_box("th_seq", "SEQ", .Fixed { pt: 44.0 }, .Hug, tbl_hdr_st)
+            v.text_box("th_tick", "TICK", .Fixed { pt: 72.0 }, .Hug, tbl_hdr_st)
+            v.text_box("th_kind", "KIND", .Fixed { pt: 196.0 }, .Hug, tbl_hdr_st)
+            v.text_box("th_route", "ACTOR -> TARGET", .Fixed { pt: 150.0 }, .Hug, tbl_hdr_st)
+            v.text_box("th_scope", "TASK / SCOPE / REV", .Fixed { pt: 210.0 }, .Hug, tbl_hdr_st)
+            v.text("th_dec", "DECISION", tbl_hdr_st)
+            v.space()
+            v.text("th_range", range_txt, tbl_hdr_st)
+        }
+
+        v.col("insp_event_window", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: scroll_box_st }) { mut v =>
+            for i in win_start..win_end {
+                let row_ev = s.trace.events[i]
+                let is_sel = row_ev.seq == s.selected_seq
+                let r_st = if is_sel { row_sel_st } else { row_norm_st }
+                let s_st = if is_sel { col_seq_sel_st } else { col_seq_st }
+                let (d_dot, d_txt) = match row_ev.decision {
+                    .Accepted => (dot_acc_st, txt_acc_st),
+                    .Rejected => (dot_rej_st, txt_rej_st),
+                    .Observed => (dot_obs_st, txt_obs_st),
+                }
+
+                v.row_at("ev_trace_row", i, ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: 21.0 },
+                    align: .Center,
+                    gap: 8.0,
+                    style: r_st,
+                }) { mut v =>
+                    v.on_click(Msg.SelectEvent { seq: row_ev.seq })
+                    v.text_box("c_seq", "#${pad2(row_ev.seq)}", .Fixed { pt: 44.0 }, .Hug, s_st)
+                    v.text_box("c_tick", "${pad4(row_ev.tick_ms)} ms", .Fixed { pt: 72.0 }, .Hug, col_tick_st)
+                    v.text_box("c_kind", event_kind_label(row_ev.kind), .Fixed { pt: 196.0 }, .Hug, col_kind_st)
+                    v.text_box(
+                        "c_actor",
+                        "${actor_short(row_ev.actor)} -> ${actor_short(row_ev.target)}",
+                        .Fixed { pt: 150.0 },
+                        .Hug,
+                        col_actor_st,
+                    )
+                    let scope_cell = if row_ev.task_id.is_empty() && row_ev.scope.is_empty() {
+                        "-"
+                    } else {
+                        "${row_ev.task_id} · ${row_ev.scope} r${row_ev.revision}"
+                    }
+                    v.text_box(
+                        "c_scope",
+                        scope_cell,
+                        .Fixed { pt: 210.0 },
+                        .Hug,
+                        col_scope_st,
+                    )
+                    v.row("c_dec_wrap", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                        v.rect("c_dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: d_dot })
+                        v.text("c_dec", decision_label(row_ev.decision), d_txt)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_metric_cell(
+    mut v: ui.View<Msg>,
+    key_prefix: str,
+    label: str,
+    val: str,
+    val_col: ui.Color,
+) {
+    let cell_st = v.style(ui.Style {
+        bg: .Some(bg_card()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    let l_st = v.style(text_style(ink_secondary(), 9.5, ui.FACE_REGULAR))
+    let v_st = v.style(tabular_style(val_col, 11.0))
+
+    v.row("${key_prefix}_cell", ui.Box {
+        w: .Fixed { pt: 153.0 },
+        h: .Fixed { pt: 25.0 },
+        align: .Center,
+        justify: .SpaceBetween,
+        style: cell_st,
+    }) { mut v =>
+        v.text("${key_prefix}_l", label, l_st)
+        v.text("${key_prefix}_v", val, v_st)
+    }
+}
+
+pub fn draw_mission_sidebar(s: AppState, snap: chaos.sim.StepSnapshot, mut v: ui.View<Msg>) {
+    // Sidebar width: 340 pt, inner card width with 12 pt x-pad and 1 pt border = 314 pt.
+    let banner_st = v.style(tinted_card_style(ui.Insets.xy(12.0, 7.0), tone_warm(), 8.0))
+    let banner_title_st = v.style(text_style(accent_warm(), 10.0, ui.FACE_BOLD))
+    let banner_ver_st = v.style(tabular_style(ink_secondary(), 9.5))
+    let banner_sub_st = v.style(text_style(ink_secondary(), 10.0, ui.FACE_REGULAR))
+
+    let card_panel_st = v.style(panel_style(ui.Insets.xy(12.0, 9.0)))
+    let sec_hdr_st = v.style(text_style(ink_secondary(), 10.0, ui.FACE_SEMIBOLD))
+
+    let has_failover = has_accepted_failover_through(s.trace, s.step)
+    let (out_lbl, out_tone) = outcome_badge_info(snap, s.trace.summary.scenario_outcome, has_failover)
+    let scen_title_st = v.style(text_style(ink_primary(), 12.5, ui.FACE_SEMIBOLD))
+    let scen_desc_st = v.style(text_style(ink_secondary(), 10.0, ui.FACE_REGULAR))
+
+    let step_tag_st = v.style(tabular_style(ink_muted(), 9.5))
+
+    let bud_lbl_st = v.style(text_style(ink_secondary(), 10.0, ui.FACE_MEDIUM))
+    let bud_col = if snap.budget_remaining == 0 { accent_fault() } else { ink_primary() }
+    let bud_val_st = v.style(tabular_style(bud_col, 11.0))
+    let bar_track_st = v.style(ui.Style {
+        bg: .Some(bg_track()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 3.5,
+        clip_children: true,
+    })
+    let bar_ratio: f32 = if snap.budget_initial == 0 {
+        0.0
+    } else {
+        std.num.clamp(snap.budget_remaining.to_f32() / snap.budget_initial.to_f32(), 0.0, 1.0)
+    }
+    let bar_fill_w: f32 = 312.0 * bar_ratio
+    let bar_fill_col = if snap.budget_remaining == 0 {
+        accent_fault()
+    } else if snap.budget_remaining * 2 <= snap.budget_initial {
+        accent_amber()
+    } else {
+        accent_mint()
+    }
+    let bar_fill_st = v.style(ui.Style {
+        bg: .Some(bar_fill_col),
+        radius: 2.5,
+    })
+
+    let hash_box_st = v.style(ui.Style {
+        bg: .Some(bg_card()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets.xy(8.0, 5.0),
+    })
+    let meta_k_st = v.style(text_style(ink_muted(), 9.5, ui.FACE_MEDIUM))
+    let hash_v_st = v.style(tabular_style(accent_warm(), 10.5))
+
+    let ver_hdr_st = v.style(text_style(ink_primary(), 10.0, ui.FACE_SEMIBOLD))
+    let ver_sub_st = v.style(text_style(ink_muted(), 9.5, ui.FACE_REGULAR))
+    let report = s.trace.verification
+    let passed_checks: u64 = 0
+    for ci in 0..report.checks.len() {
+        if report.checks[ci].passed { passed_checks += 1 }
+    }
+    let ver_tone = if report.all_passed { tone_mint() } else { tone_fault() }
+
+    let inv_row_st = v.style(ui.Style {
+        bg: .Some(bg_card()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 4.5,
+        pad: ui.Insets.xy(7.0, 3.0),
+    })
+    let inv_name_st = v.style(text_style(ink_primary(), 9.5, ui.FACE_MEDIUM))
+    let inv_key_st = v.style(text_style(accent_warm(), 9.5, ui.FACE_SEMIBOLD))
+    let inv_obs_st = v.style(tabular_style(ink_muted(), 9.0))
+    let model_foot_st = v.style(tabular_style(ink_muted(), 9.0))
+
+    v.col("mission_sidebar", ui.Box { w: .Fixed { pt: 340.0 }, h: .Fill, gap: 8.0 }) { mut v =>
+        // 1. Honest synthetic simulation banner (52 pt)
+        v.col("sim_banner", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, justify: .SpaceBetween, style: banner_st }) { mut v =>
+            v.row("sim_b_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("sim_b_title", "SIMULATED TRACE · SYNTHETIC DATA", banner_title_st)
+                v.text("sim_b_ver", chaos.sim.version_tag(), banner_ver_st)
+            }
+            v.text("sim_b_sub", "Offline Blood simulator · no real APIs", banner_sub_st)
+        }
+
+        // 2. Scenario Outcome Card (108 pt — explicitly separate from verification)
+        v.col("outcome_card", ui.Box { w: .Fill, h: .Fixed { pt: 108.0 }, gap: 5.0, style: card_panel_st }) { mut v =>
+            v.row("out_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("out_lbl", "SCENARIO OUTCOME", sec_hdr_st)
+                draw_pill(mut v, "out_badge", out_lbl, out_tone, 9.0, ui.Insets.xy(6.5, 2.0))
+            }
+            v.text("out_scen_title", s.scenario.title(), scen_title_st)
+            v.text_box("out_scen_desc", s.scenario.description(), .Fill, .Hug, scen_desc_st)
+        }
+
+        // 3. Telemetry & Determinism Card (244 pt)
+        v.col("telemetry_card", ui.Box { w: .Fill, h: .Fixed { pt: 244.0 }, justify: .SpaceBetween, style: card_panel_st }) { mut v =>
+            v.row("tel_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("tel_title", "MISSION TELEMETRY", sec_hdr_st)
+                v.text("tel_step", "T+${pad4(snap.tick_ms)} ms", step_tag_st)
+            }
+
+            v.col("tel_grid", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.row("tg_r1", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                    let comp_col = if snap.tasks_completed > 0 { accent_mint() } else { ink_primary() }
+                    let fail_col = if snap.tasks_failed > 0 { accent_fault() } else { ink_primary() }
+                    draw_metric_cell(mut v, "m_comp", "Completed", "${snap.tasks_completed}/${s.trace.summary.tasks_total}", comp_col)
+                    draw_metric_cell(mut v, "m_fail", "Failed", "${snap.tasks_failed}", fail_col)
+                }
+                v.row("tg_r2", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                    let flt_col = if snap.faults_injected > 0 { accent_fault() } else { ink_primary() }
+                    draw_metric_cell(mut v, "m_att", "Attempts", "${snap.total_attempts}", ink_primary())
+                    draw_metric_cell(mut v, "m_flt", "Faults", "${snap.faults_injected}", flt_col)
+                }
+                v.row("tg_r3", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                    let rty_col = if snap.retries_scheduled > 0 { accent_amber() } else { ink_primary() }
+                    let dup_col = if snap.duplicates_suppressed > 0 { accent_amber() } else { ink_primary() }
+                    draw_metric_cell(mut v, "m_rty", "Retries", "${snap.retries_scheduled}", rty_col)
+                    draw_metric_cell(mut v, "m_dup", "Dups Suppressed", "${snap.duplicates_suppressed}", dup_col)
+                }
+                v.row("tg_r4", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                    let rej_col = if snap.stale_or_conflict_rejected > 0 { accent_fault() } else { ink_primary() }
+                    let lck_col = if !snap.active_locks.is_empty() { accent_warm() } else { ink_secondary() }
+                    draw_metric_cell(mut v, "m_rej", "Stale/Conflict Rej", "${snap.stale_or_conflict_rejected}", rej_col)
+                    draw_metric_cell(mut v, "m_lck", "Active Locks", "${snap.active_locks.len()}", lck_col)
+                }
+            }
+
+            v.col("tel_budget", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.row("bud_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("bud_lbl", "Budget Remaining", bud_lbl_st)
+                    v.text("bud_val", "${snap.budget_remaining} / ${snap.budget_initial}", bud_val_st)
+                }
+                v.row("bud_bar_track", ui.Box {
+                    w: .Fixed { pt: 314.0 },
+                    h: .Fixed { pt: 7.0 },
+                    align: .Center,
+                    style: bar_track_st,
+                }) { mut v =>
+                    if bar_fill_w > 0.5 {
+                        v.rect("bud_bar_fill", ui.Box {
+                            w: .Fixed { pt: bar_fill_w },
+                            h: .Fixed { pt: 5.0 },
+                            style: bar_fill_st,
+                        })
+                    }
+                }
+            }
+
+            v.col("tel_hash_box", ui.Box { w: .Fill, h: .Fixed { pt: 58.0 }, justify: .SpaceBetween, style: hash_box_st }) { mut v =>
+                v.row("th_row0", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("sd_k", "Seed", meta_k_st)
+                    v.text("sd_v", "${s.seed}", step_tag_st)
+                }
+                v.row("th_row1", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("th_k", "Trace Hash", meta_k_st)
+                    v.text("th_v", "#${s.trace.summary.trace_hash_hex}", hash_v_st)
+                }
+                v.row("th_row2", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("rp_k", "Replay", meta_k_st)
+                    match s.replay_verified {
+                        .Some(ok) => {
+                            let rp_tone = if ok { tone_mint() } else { tone_fault() }
+                            let rp_lbl = if ok { "MATCHED · DETERMINISTIC" } else { "MISMATCH" }
+                            let rp_st = v.style(pill_tabular_style(rp_tone, 9.0, ui.Insets.xy(6.0, 1.5)))
+                            v.button_styled("rp_matched_btn", rp_lbl, rp_st, .VerifyReplay)
+                        },
+                        .None => {
+                            let rp_btn_st = v.style(tone_button_style(tone_warm(), 9.0, ui.Insets.xy(7.0, 1.5)))
+                            v.button_styled("rp_verify_btn", "Verify [D]", rp_btn_st, .VerifyReplay)
+                        },
+                    }
+                }
+            }
+        }
+
+        // 4. Verification & Invariants Card (6 / 6, fills remaining 270 pt)
+        v.col("verification_card", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, style: card_panel_st }) { mut v =>
+            v.col("ver_top_grp", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.row("ver_hdr_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("ver_title", "VERIFICATION & INVARIANTS", ver_hdr_st)
+                    draw_pill(mut v, "ver_badge", "${passed_checks} / ${report.invariants_checked}", ver_tone, 9.0, ui.Insets.xy(6.0, 1.5))
+                }
+                v.text("ver_sep_note", "Separate from scenario outcome · holds on recovery & halt", ver_sub_st)
+            }
+
+            v.col("ver_checks_list", ui.Box { w: .Fill, h: .Hug, gap: 3.5 }) { mut v =>
+                let key_inv = s.scenario.key_invariant()
+                for idx in 0..report.checks.len() {
+                    let chk = report.checks[idx]
+                    let is_key = chk.id == key_inv
+                    let p_tone = if chk.passed { tone_mint() } else { tone_fault() }
+                    let p_lbl = if chk.passed { "PASS" } else { "FAIL" }
+                    let n_st = if is_key { inv_key_st } else { inv_name_st }
+                    let title_txt = if is_key {
+                        "* ${invariant_short_name(chk.id)}"
+                    } else {
+                        invariant_short_name(chk.id)
+                    }
+
+                    v.row_at("inv_row", idx, ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: 25.0 },
+                        align: .Center,
+                        gap: 6.0,
+                        style: inv_row_st,
+                    }) { mut v =>
+                        draw_pill(mut v, "inv_verdict", p_lbl, p_tone, 8.5, ui.Insets.xy(5.0, 1.0))
+                        v.text("inv_name", title_txt, n_st)
+                        v.space()
+                        v.text("inv_obs", "${chk.observations} obs", inv_obs_st)
+                    }
+                }
+            }
+
+            v.text("ver_footer", "Finite model proved: 40 states, 92 edges · 6 planted checks", model_foot_st)
+        }
+    }
+}

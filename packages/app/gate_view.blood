@@ -1,0 +1,777 @@
+namespace chaos.app
+
+priv fn current_case_meta(s: AppState) -> (str, str, str, str) {
+    if s.gate_bundle.cases.is_empty() {
+        return (
+            "empty_bundle",
+            "No Demo Cases Loaded",
+            "No release gate demo cases are available in this bundle.",
+            "SIMULATED FALLBACK",
+        )
+    }
+    let idx = std.num.min(s.gate_case_idx, s.gate_bundle.cases.len() - 1)
+    let c = s.gate_bundle.cases[idx]
+    (
+        c.case_id.clone(),
+        c.title.clone(),
+        c.description.clone(),
+        c.origin_label.clone(),
+    )
+}
+
+priv fn draw_gate_metric_cell(
+    mut v: ui.View<Msg>,
+    key_prefix: str,
+    label: str,
+    val: str,
+    val_col: ui.Color,
+) {
+    let cell_st = v.style(ui.Style {
+        bg: .Some(bg_card()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets.xy(8.0, 3.5),
+    })
+    let l_st = v.style(text_style(ink_secondary(), 9.5, ui.FACE_REGULAR))
+    let v_st = v.style(tabular_style(val_col, 11.0))
+
+    v.row("${key_prefix}_cell", ui.Box {
+        w: .Fixed { pt: 153.0 },
+        h: .Fixed { pt: 24.0 },
+        align: .Center,
+        justify: .SpaceBetween,
+        style: cell_st,
+    }) { mut v =>
+        v.text("${key_prefix}_l", label, l_st)
+        v.text("${key_prefix}_v", val, v_st)
+    }
+}
+
+pub fn draw_gate_compare_panel(s: AppState, mut v: ui.View<Msg>) {
+    let panel_st = v.style(panel_style(ui.Insets.xy(14.0, 8.0)))
+    let (_, case_title, case_desc, origin_label) = current_case_meta(s)
+    let report = s.gate_report
+    let naive = report.naive_baseline
+
+    let title_st = v.style(text_style(ink_primary(), 12.0, ui.FACE_SEMIBOLD))
+    let desc_st = v.style(text_style(ink_secondary(), 10.0, ui.FACE_REGULAR))
+
+    let (naive_pill_lbl, naive_pill_tone) = if naive.diverges_from_gate && naive.naive_allows {
+        if report.observed_facts.receipts_stale_or_wrong_rev > 0u64 {
+            ("WOULD ALLOW · STALE", tone_fault())
+        } else {
+            ("WOULD ALLOW · FLAGGED", tone_fault())
+        }
+    } else if naive.naive_allows {
+        ("ALLOW", tone_mint())
+    } else {
+        ("NON-GREEN", tone_neutral())
+    }
+    let naive_border = if naive.diverges_from_gate && naive.naive_allows {
+        border_fault()
+    } else {
+        border_hairline()
+    }
+    let naive_card_st = v.style(card_style(ui.Insets.xy(10.0, 7.0), naive_border))
+
+    let verdict_tone = gate_decision_tone(report.decision)
+    let verdict_lbl = "${gate_decision_label(report.decision)} · EXIT ${report.exit_code}"
+    let bound_card_st = v.style(card_style(ui.Insets.xy(10.0, 7.0), verdict_tone.border))
+
+    let card_hdr_muted_st = v.style(text_style(ink_secondary(), 9.5, ui.FACE_SEMIBOLD))
+    let card_hdr_prim_st = v.style(text_style(ink_primary(), 9.5, ui.FACE_SEMIBOLD))
+    let sub_muted_st = v.style(text_style(ink_muted(), 9.0, ui.FACE_REGULAR))
+
+    let inset_box_st = v.style(ui.Style {
+        bg: .Some(bg_track()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 4.5,
+        pad: ui.Insets.xy(8.0, 4.5),
+        clip_children: true,
+    })
+    let expl_st = v.style(text_style(ink_primary(), 9.5, ui.FACE_REGULAR))
+
+    let meta_k_st = v.style(text_style(ink_muted(), 8.5, ui.FACE_SEMIBOLD))
+    let proj_st = v.style(tabular_style(ink_primary(), 9.5))
+    let short_sha_st = v.style(tabular_style(accent_warm(), 9.5))
+    let micro_k_st = v.style(text_style(ink_muted(), 8.0, ui.FACE_SEMIBOLD))
+    let micro_src_st = v.style(tabular_style(ink_muted(), 8.0))
+    let full_sha_st = v.style(tabular_style(ink_primary(), 9.5))
+
+    let tree_lbl = if report.working_tree_clean { "CLEAN TREE" } else { "DIRTY TREE" }
+    let tree_tone = if report.working_tree_clean { tone_mint() } else { tone_fault() }
+    let proj_disp = if report.project_id.is_empty() { "(empty)" } else { truncate_text(report.project_id, 22u64) }
+    let full_rev_disp = if report.candidate_revision.is_empty() {
+        "(empty revision)"
+    } else {
+        truncate_text(report.candidate_revision, 52u64)
+    }
+
+    v.col("gate_compare_panel", ui.Box { w: .Fill, h: .Fixed { pt: 172.0 }, gap: 6.0, style: panel_st }) { mut v =>
+        v.col("cmp_hdr_block", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, justify: .SpaceBetween }) { mut v =>
+            v.row("cmp_top_row", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                draw_pill(mut v, "cmp_tag", "GATE COMPARE", tone_warm(), 8.5, ui.Insets.xy(6.0, 1.5))
+                v.text("cmp_title", truncate_text(case_title, 54u64), title_st)
+                v.space()
+                draw_pill(
+                    mut v,
+                    "cmp_origin_pill",
+                    truncate_text(origin_label, 42u64),
+                    gate_origin_tone(origin_label),
+                    8.5,
+                    ui.Insets.xy(7.0, 2.0),
+                )
+            }
+            v.row("cmp_desc_row", ui.Box { w: .Fill, h: .Fixed { pt: 15.0 }, align: .Center }) { mut v =>
+                v.text("cmp_desc", truncate_text(case_desc, 126u64), desc_st)
+            }
+        }
+
+        v.row("cmp_cards_row", ui.Box { w: .Fill, h: .Fixed { pt: 110.0 }, gap: 10.0 }) { mut v =>
+            // Left card: Naive "Latest Green" Baseline
+            v.col("gate_naive_card", ui.Box {
+                w: .Fixed { pt: 433.0 },
+                h: .Fixed { pt: 110.0 },
+                justify: .SpaceBetween,
+                style: naive_card_st,
+            }) { mut v =>
+                v.row("naive_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 21.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("naive_title", "NAIVE \"LATEST GREEN\" BASELINE", card_hdr_muted_st)
+                    draw_pill(mut v, "naive_verdict_pill", naive_pill_lbl, naive_pill_tone, 9.0, ui.Insets.xy(7.0, 2.0))
+                }
+                v.row("naive_meta", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, align: .Center, gap: 6.0 }) { mut v =>
+                    if naive.diverges_from_gate {
+                        draw_pill(mut v, "naive_align_pill", "DIVERGES FROM GATE", tone_amber(), 8.0, ui.Insets.xy(5.5, 1.0))
+                        v.text("naive_sub", "ignores candidate SHA & receipt hygiene", sub_muted_st)
+                    } else {
+                        draw_pill(mut v, "naive_align_pill", "ALIGNED WITH GATE", tone_muted(), 8.0, ui.Insets.xy(5.5, 1.0))
+                        v.text("naive_sub", "latest decoded status per required check", sub_muted_st)
+                    }
+                }
+                v.col("naive_expl_box", ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: 45.0 },
+                    justify: .Center,
+                    style: inset_box_st,
+                }) { mut v =>
+                    v.text_box("naive_expl_txt", truncate_text(naive.explanation, 150u64), .Fill, .Hug, expl_st)
+                }
+            }
+
+            // Right card: Revision-Bound Blood Gate
+            v.col("gate_bound_card", ui.Box {
+                w: .Fixed { pt: 433.0 },
+                h: .Fixed { pt: 110.0 },
+                justify: .SpaceBetween,
+                style: bound_card_st,
+            }) { mut v =>
+                v.row("bound_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 21.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("bound_title", "REVISION-BOUND BLOOD GATE", card_hdr_prim_st)
+                    draw_pill(mut v, "gate_verdict_pill", verdict_lbl, verdict_tone, 9.0, ui.Insets.xy(7.5, 2.0))
+                }
+                v.row("bound_meta", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, align: .Center, gap: 5.0 }) { mut v =>
+                    v.text("bound_pk", "PROJECT", meta_k_st)
+                    v.text("bound_pv", proj_disp, proj_st)
+                    v.text("bound_sep", "·", sub_muted_st)
+                    v.text("bound_rk", "SHORT", meta_k_st)
+                    v.text("bound_rv", short_rev(report.candidate_revision), short_sha_st)
+                    v.space()
+                    draw_pill(mut v, "bound_tree_pill", tree_lbl, tree_tone, 8.0, ui.Insets.xy(6.0, 1.5))
+                }
+                v.col("bound_sha_box", ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: 45.0 },
+                    justify: .SpaceBetween,
+                    style: inset_box_st,
+                }) { mut v =>
+                    v.row("bound_sha_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("sha_lbl", "CANDIDATE REVISION (FULL SHA)", micro_k_st)
+                        v.text("sha_src", "SRC: ${truncate_text(report.source_origin, 24u64)}", micro_src_st)
+                    }
+                    v.text("bound_full_rev", full_rev_disp, full_sha_st)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_gate_matrix_panel(s: AppState, mut v: ui.View<Msg>) {
+    let panel_st = v.style(panel_style(ui.Insets.xy(14.0, 8.0)))
+    let report = s.gate_report
+    let facts = report.observed_facts
+
+    let hdr_st = v.style(text_style(ink_primary(), 10.5, ui.FACE_SEMIBOLD))
+    let sub_hdr_st = v.style(text_style(ink_secondary(), 9.5, ui.FACE_SEMIBOLD))
+    let count_st = v.style(tabular_style(ink_muted(), 9.5))
+    let tbl_hdr_st = v.style(tabular_style(ink_muted(), 8.5))
+
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg_track()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets.xy(5.0, 4.0),
+        clip_children: true,
+    })
+
+    let row_card_st = v.style(ui.Style {
+        bg: .Some(bg_card()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 4.5,
+        pad: ui.Insets.xy(7.0, 4.0),
+        clip_children: true,
+    })
+    let row_compact_st = v.style(ui.Style {
+        bg: .Some(bg_card()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 4.0,
+        pad: ui.Insets.xy(7.0, 0.0),
+        clip_children: true,
+    })
+
+    let c_id_st = v.style(tabular_style(ink_primary(), 9.5))
+    let c_kind_st = v.style(tabular_style(accent_warm(), 9.0))
+    let c_cand_st = v.style(tabular_style(ink_secondary(), 9.5))
+    let c_obs_match_st = v.style(tabular_style(accent_mint(), 9.5))
+    let c_obs_stale_st = v.style(tabular_style(accent_fault(), 9.5))
+    let c_obs_miss_st = v.style(tabular_style(ink_muted(), 9.5))
+    let c_stat_pass_st = v.style(tabular_style(accent_mint(), 9.5))
+    let c_stat_fail_st = v.style(tabular_style(accent_fault(), 9.5))
+    let c_stat_other_st = v.style(tabular_style(accent_amber(), 9.5))
+    let c_prod_st = v.style(mono_style(ink_secondary(), 9.0))
+
+    let sum_k_st = v.style(text_style(ink_muted(), 8.0, ui.FACE_SEMIBOLD))
+    let sum_v_st = v.style(text_style(ink_secondary(), 9.0, ui.FACE_REGULAR))
+    let sum_orig_st = v.style(tabular_style(ink_muted(), 8.5))
+
+    let empty_mint_st = v.style(text_style(accent_mint(), 10.0, ui.FACE_MEDIUM))
+    let empty_fault_st = v.style(text_style(accent_fault(), 10.0, ui.FACE_MEDIUM))
+    let mint_dot_st = v.style(ui.Style { bg: .Some(accent_mint()), radius: 3.5 })
+
+    let rej_row_st = v.style(ui.Style {
+        bg: .Some(bg_card()),
+        border: .Some(border_amber()),
+        border_w: 1.0,
+        radius: 4.0,
+        pad: ui.Insets.xy(6.0, 0.0),
+        clip_children: true,
+    })
+    let rej_id_st = v.style(tabular_style(ink_primary(), 9.0))
+    let rej_chk_st = v.style(tabular_style(accent_warm(), 9.0))
+    let rej_det_st = v.style(text_style(ink_secondary(), 9.0, ui.FACE_REGULAR))
+
+    let (rev_badge_lbl, rev_badge_tone) = gate_matrix_badge_info(report)
+
+    let obs_total = report.check_observations.len()
+    let obs_max = 4u64
+    let obs_shown = std.num.min(obs_total, obs_max)
+
+    let rej_total = report.rejected_receipts.len()
+    let rej_max = 3u64
+    let rej_shown = std.num.min(rej_total, rej_max)
+
+    v.col("gate_matrix_panel", ui.Box { w: .Fill, h: .Fixed { pt: 278.0 }, gap: 5.0, style: panel_st }) { mut v =>
+        v.row("mtx_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 19.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("mtx_title", "REQUIRED CHECKS & EVIDENCE RECEIPTS MATRIX", hdr_st)
+            v.text(
+                "mtx_counts",
+                "${facts.checks_passed}/${facts.required_checks_total} passed · ${facts.receipts_total} receipt(s)",
+                count_st,
+            )
+            if obs_total > obs_max {
+                draw_pill(mut v, "mtx_obs_more", "+${obs_total - obs_max} more checks", tone_amber(), 8.0, ui.Insets.xy(5.0, 1.0))
+            }
+            v.space()
+            draw_pill(mut v, "mtx_rev_badge", rev_badge_lbl, rev_badge_tone, 8.5, ui.Insets.xy(6.5, 1.5))
+        }
+
+        v.row("mtx_tbl_hdr", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 14.0 },
+            align: .Center,
+            gap: 8.0,
+            pad: ui.Insets.xy(12.0, 0.0),
+        }) { mut v =>
+            v.text_box("mth_id", "CHECK ID", .Fixed { pt: 122.0 }, .Hug, tbl_hdr_st)
+            v.text_box("mth_kind", "KIND", .Fixed { pt: 58.0 }, .Hug, tbl_hdr_st)
+            v.text_box("mth_cand", "CANDIDATE", .Fixed { pt: 92.0 }, .Hug, tbl_hdr_st)
+            v.text_box("mth_obs", "OBSERVED", .Fixed { pt: 124.0 }, .Hug, tbl_hdr_st)
+            v.text_box("mth_stat", "STATUS", .Fixed { pt: 84.0 }, .Hug, tbl_hdr_st)
+            v.text_box("mth_prod", "PRODUCER", .Fixed { pt: 182.0 }, .Hug, tbl_hdr_st)
+            v.text("mth_verd", "VERDICT", tbl_hdr_st)
+        }
+
+        v.col("mtx_checks_box", ui.Box { w: .Fill, h: .Fixed { pt: 106.0 }, gap: 4.0, style: box_st }) { mut v =>
+            if obs_total == 0u64 {
+                v.row("mtx_obs_empty", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    v.text("mtx_obs_empty_t", "No required checks declared in candidate policy", empty_fault_st)
+                }
+            } else if obs_total <= 2u64 {
+                for idx in 0..obs_shown {
+                    let obs = report.check_observations[idx]
+                    let (obs_rev_txt, obs_rev_st) = if obs.observed_revision.is_empty() {
+                        ("— (missing)", c_obs_miss_st)
+                    } else if obs.observed_revision == obs.candidate_revision {
+                        ("${short_rev(obs.observed_revision)} == cand", c_obs_match_st)
+                    } else {
+                        ("${short_rev(obs.observed_revision)} != cand", c_obs_stale_st)
+                    }
+                    let (stat_txt, stat_st) = if obs.observed_status.is_empty() {
+                        ("—", c_obs_miss_st)
+                    } else if obs.observed_status == "passed" {
+                        ("passed", c_stat_pass_st)
+                    } else if obs.observed_status == "failed" {
+                        ("failed", c_stat_fail_st)
+                    } else {
+                        (truncate_text(obs.observed_status, 11u64), c_stat_other_st)
+                    }
+                    let prod_txt = if obs.producer.is_empty() { "—" } else { truncate_text(obs.producer, 26u64) }
+                    let sum_txt = if obs.evidence_note.is_empty() {
+                        "No structured observation note recorded."
+                    } else {
+                        truncate_text(obs.evidence_note, 72u64)
+                    }
+                    let obs_reason_txt = truncate_text(
+                        "${gate_reason_code_label(obs.primary_reason)} · ${obs.eligible_receipts}/${obs.matched_receipts} elig",
+                        36u64,
+                    )
+                    let v_tone = gate_verdict_tone(obs.verdict)
+
+                    v.col_at("chk_obs_card", idx, ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: 45.0 },
+                        justify: .SpaceBetween,
+                        style: row_card_st,
+                    }) { mut v =>
+                        v.row("line1", ui.Box { w: .Fill, h: .Fixed { pt: 19.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                            v.text_box("c_id", truncate_text(obs.check_id, 18u64), .Fixed { pt: 122.0 }, .Hug, c_id_st)
+                            v.text_box("c_kind", truncate_text(obs.kind, 8u64), .Fixed { pt: 58.0 }, .Hug, c_kind_st)
+                            v.text_box("c_cand", short_rev(obs.candidate_revision), .Fixed { pt: 92.0 }, .Hug, c_cand_st)
+                            v.text_box("c_obs", obs_rev_txt, .Fixed { pt: 124.0 }, .Hug, obs_rev_st)
+                            v.text_box("c_stat", stat_txt, .Fixed { pt: 84.0 }, .Hug, stat_st)
+                            v.text_box("c_prod", prod_txt, .Fixed { pt: 182.0 }, .Hug, c_prod_st)
+                            draw_pill(mut v, "c_verd", obs.verdict, v_tone, 8.5, ui.Insets.xy(6.5, 1.5))
+                        }
+                        v.row("line2", ui.Box { w: .Fill, h: .Fixed { pt: 14.0 }, align: .Center, gap: 6.0 }) { mut v =>
+                            v.text("s_k", "FACTS", sum_k_st)
+                            v.text("s_v", sum_txt, sum_v_st)
+                            v.space()
+                            v.text("s_o", obs_reason_txt, sum_orig_st)
+                        }
+                    }
+                }
+            } else {
+                for idx in 0..obs_shown {
+                    let obs = report.check_observations[idx]
+                    let (obs_rev_txt, obs_rev_st) = if obs.observed_revision.is_empty() {
+                        ("— (missing)", c_obs_miss_st)
+                    } else if obs.observed_revision == obs.candidate_revision {
+                        ("${short_rev(obs.observed_revision)} == cand", c_obs_match_st)
+                    } else {
+                        ("${short_rev(obs.observed_revision)} != cand", c_obs_stale_st)
+                    }
+                    let (stat_txt, stat_st) = if obs.observed_status.is_empty() {
+                        ("—", c_obs_miss_st)
+                    } else if obs.observed_status == "passed" {
+                        ("passed", c_stat_pass_st)
+                    } else if obs.observed_status == "failed" {
+                        ("failed", c_stat_fail_st)
+                    } else {
+                        (truncate_text(obs.observed_status, 11u64), c_stat_other_st)
+                    }
+                    let prod_txt = if obs.producer.is_empty() { "—" } else { truncate_text(obs.producer, 26u64) }
+                    let v_tone = gate_verdict_tone(obs.verdict)
+
+                    v.row_at("chk_obs_row", idx, ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: 21.0 },
+                        align: .Center,
+                        gap: 8.0,
+                        style: row_compact_st,
+                    }) { mut v =>
+                        v.text_box("c_id", truncate_text(obs.check_id, 18u64), .Fixed { pt: 122.0 }, .Hug, c_id_st)
+                        v.text_box("c_kind", truncate_text(obs.kind, 8u64), .Fixed { pt: 58.0 }, .Hug, c_kind_st)
+                        v.text_box("c_cand", short_rev(obs.candidate_revision), .Fixed { pt: 92.0 }, .Hug, c_cand_st)
+                        v.text_box("c_obs", obs_rev_txt, .Fixed { pt: 124.0 }, .Hug, obs_rev_st)
+                        v.text_box("c_stat", stat_txt, .Fixed { pt: 84.0 }, .Hug, stat_st)
+                        v.text_box("c_prod", prod_txt, .Fixed { pt: 182.0 }, .Hug, c_prod_st)
+                        draw_pill(mut v, "c_verd", obs.verdict, v_tone, 8.0, ui.Insets.xy(5.5, 1.0))
+                    }
+                }
+            }
+        }
+
+        v.row("mtx_rej_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 16.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("rej_title", "REJECTED / STALE / MALFORMED RECEIPTS", sub_hdr_st)
+            let rej_cnt_tone = if rej_total == 0u64 { tone_mint() } else { tone_amber() }
+            draw_pill(mut v, "rej_cnt_pill", "$rej_total", rej_cnt_tone, 8.0, ui.Insets.xy(5.5, 1.0))
+            if rej_total > rej_max {
+                draw_pill(mut v, "rej_more_pill", "(+${rej_total - rej_max} more)", tone_amber(), 8.0, ui.Insets.xy(5.5, 1.0))
+            }
+            v.space()
+            v.text(
+                "rej_summary_counts",
+                "${facts.receipts_stale_or_wrong_rev} stale · ${facts.receipts_duplicate_or_conflict} dup/conflict · ${facts.receipts_unknown_or_interrupted} unknown · ${facts.receipts_malformed_or_unsupported} malformed",
+                count_st,
+            )
+        }
+
+        v.col("mtx_rej_box", ui.Box { w: .Fill, h: .Fill, gap: 3.0, style: box_st }) { mut v =>
+            if rej_total == 0u64 {
+                v.row("rej_empty_row", ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: 24.0 },
+                    align: .Center,
+                    gap: 7.0,
+                    pad: ui.Insets.xy(8.0, 0.0),
+                }) { mut v =>
+                    v.rect("rej_ok_dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: mint_dot_st })
+                    v.text("rej_ok_txt", "No rejected receipts for this candidate", empty_mint_st)
+                    v.space()
+                    v.text("rej_ok_sub", "schema v1 · producer allowlist · clean revision binding", count_st)
+                }
+            } else {
+                for r_idx in 0..rej_shown {
+                    let rej = report.rejected_receipts[r_idx]
+                    let rid_disp = if rej.receipt_id.is_empty() {
+                        "(missing-id)"
+                    } else {
+                        truncate_text(rej.receipt_id, 28u64)
+                    }
+                    let cid_disp = if rej.check_id.is_empty() {
+                        "—"
+                    } else {
+                        truncate_text(rej.check_id, 14u64)
+                    }
+                    let (rev_disp, rev_st) = if rej.observed_revision.is_empty() {
+                        ("rev:—", c_obs_miss_st)
+                    } else if rej.observed_revision != report.candidate_revision {
+                        (short_rev(rej.observed_revision), c_obs_stale_st)
+                    } else {
+                        (short_rev(rej.observed_revision), c_cand_st)
+                    }
+                    let code_tone = if rej.code == .WrongRevisionStale { tone_fault() } else { tone_amber() }
+
+                    v.row_at("rej_row", r_idx, ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: 22.0 },
+                        align: .Center,
+                        gap: 6.0,
+                        style: rej_row_st,
+                    }) { mut v =>
+                        v.row("code_col", ui.Box { w: .Fixed { pt: 162.0 }, h: .Hug, align: .Center }) { mut v =>
+                            draw_pill(mut v, "code_pill", gate_reason_code_label(rej.code), code_tone, 8.0, ui.Insets.xy(5.0, 1.0))
+                        }
+                        v.text_box("rid", rid_disp, .Fixed { pt: 172.0 }, .Hug, rej_id_st)
+                        v.text_box("cid", cid_disp, .Fixed { pt: 90.0 }, .Hug, rej_chk_st)
+                        v.text_box("rev", rev_disp, .Fixed { pt: 64.0 }, .Hug, rev_st)
+                        v.text("det", truncate_text(rej.detail, 58u64), rej_det_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_gate_reasons_panel(s: AppState, mut v: ui.View<Msg>) {
+    let panel_st = v.style(panel_style(ui.Insets.xy(14.0, 8.0)))
+    let report = s.gate_report
+    let verdict_tone = gate_decision_tone(report.decision)
+
+    let hdr_st = v.style(text_style(ink_primary(), 10.5, ui.FACE_SEMIBOLD))
+    let count_st = v.style(tabular_style(ink_muted(), 9.5))
+
+    let list_box_st = v.style(ui.Style {
+        bg: .Some(bg_track()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets.xy(6.0, 4.0),
+        clip_children: true,
+    })
+    let rsn_row_st = v.style(ui.Style {
+        bg: .Some(bg_card()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 4.5,
+        pad: ui.Insets.xy(8.0, 0.0),
+        clip_children: true,
+    })
+
+    let target_warm_st = v.style(tabular_style(accent_warm(), 9.0))
+    let target_muted_st = v.style(tabular_style(ink_muted(), 9.0))
+    let detail_st = v.style(text_style(ink_primary(), 9.5, ui.FACE_REGULAR))
+
+    let next_card_st = v.style(tinted_card_style(ui.Insets.xy(12.0, 6.0), verdict_tone, 6.0))
+    let next_k_st = v.style(text_style(verdict_tone.fg, 9.0, ui.FACE_BOLD))
+    let next_tag_st = v.style(tabular_style(ink_secondary(), 8.5))
+    let next_val_st = v.style(text_style(ink_primary(), 10.5, ui.FACE_MEDIUM))
+
+    let rsn_total = report.reasons.len()
+    let rsn_max = 4u64
+    let rsn_shown = std.num.min(rsn_total, rsn_max)
+
+    v.col("gate_reasons_panel", ui.Box { w: .Fill, h: .Fill, gap: 5.0, style: panel_st }) { mut v =>
+        v.row("rsn_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("rsn_title", "DECISION REASONS", hdr_st)
+            v.text("rsn_cnt", "$rsn_total typed finding(s)", count_st)
+            if rsn_total > rsn_max {
+                draw_pill(mut v, "rsn_more", "(+${rsn_total - rsn_max} more)", tone_amber(), 8.0, ui.Insets.xy(5.5, 1.0))
+            }
+            v.space()
+            draw_pill(
+                mut v,
+                "rsn_exit_pill",
+                "${gate_decision_label(report.decision)} · EXIT ${report.exit_code}",
+                verdict_tone,
+                8.5,
+                ui.Insets.xy(6.5, 1.5),
+            )
+        }
+
+        v.col("rsn_list_box", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: list_box_st }) { mut v =>
+            for idx in 0..rsn_shown {
+                let r = report.reasons[idx]
+                let r_tone = gate_decision_tone(r.decision)
+                let (scope_txt, scope_st) = if !r.check_id.is_empty() && !r.receipt_id.is_empty() {
+                    ("${truncate_text(r.check_id, 14u64)} · ${truncate_text(r.receipt_id, 26u64)}", target_warm_st)
+                } else if !r.check_id.is_empty() {
+                    ("check: ${truncate_text(r.check_id, 28u64)}", target_warm_st)
+                } else if !r.receipt_id.is_empty() {
+                    ("rcpt: ${truncate_text(r.receipt_id, 28u64)}", target_warm_st)
+                } else {
+                    ("candidate policy", target_muted_st)
+                }
+
+                v.row_at("rsn_row", idx, ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: 27.0 },
+                    align: .Center,
+                    gap: 8.0,
+                    style: rsn_row_st,
+                }) { mut v =>
+                    v.row("rsn_code_col", ui.Box { w: .Fixed { pt: 166.0 }, h: .Hug, align: .Center }) { mut v =>
+                        draw_pill(mut v, "rsn_code_pill", gate_reason_code_label(r.code), r_tone, 8.0, ui.Insets.xy(5.5, 1.5))
+                    }
+                    v.text_box("rsn_scope", scope_txt, .Fixed { pt: 256.0 }, .Hug, scope_st)
+                    v.text("rsn_detail", truncate_text(r.detail, 68u64), detail_st)
+                }
+            }
+        }
+
+        v.col("gate_next_action_card", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: 54.0 },
+            justify: .SpaceBetween,
+            style: next_card_st,
+        }) { mut v =>
+            v.row("na_top", ui.Box { w: .Fill, h: .Fixed { pt: 15.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("na_lbl", "NEXT ACTION", next_k_st)
+                v.text("na_tag", "DETERMINISTIC OPERATOR GUIDANCE", next_tag_st)
+            }
+            v.text_box("na_val", truncate_text(report.next_action, 140u64), .Fill, .Hug, next_val_st)
+        }
+    }
+}
+
+pub fn draw_gate_sidebar(s: AppState, mut v: ui.View<Msg>) {
+    // Sidebar width: 340 pt, inner card width with 12 pt x-pad and 1 pt border = 314 pt.
+    let (_, _, _, origin_label) = current_case_meta(s)
+    let report = s.gate_report
+    let facts = report.observed_facts
+
+    let banner_tone = if s.gate_load_error.is_some() {
+        tone_amber()
+    } else {
+        gate_origin_tone(origin_label)
+    }
+    let banner_st = v.style(tinted_card_style(ui.Insets.xy(12.0, 7.0), banner_tone, 8.0))
+    let banner_title_st = v.style(text_style(banner_tone.fg, 9.5, ui.FACE_BOLD))
+    let banner_ver_st = v.style(tabular_style(ink_secondary(), 8.5))
+    let banner_sub_st = v.style(text_style(ink_secondary(), 9.0, ui.FACE_REGULAR))
+
+    let card_panel_st = v.style(panel_style(ui.Insets.xy(12.0, 8.0)))
+    let sec_hdr_st = v.style(text_style(ink_secondary(), 10.0, ui.FACE_SEMIBOLD))
+    let unc_hdr_st = v.style(text_style(ink_primary(), 10.0, ui.FACE_SEMIBOLD))
+    let unc_sub_st = v.style(text_style(ink_muted(), 9.0, ui.FACE_REGULAR))
+
+    let hash_box_st = v.style(ui.Style {
+        bg: .Some(bg_card()),
+        border: .Some(border_hairline()),
+        border_w: 1.0,
+        radius: 5.0,
+        pad: ui.Insets.xy(8.0, 5.5),
+    })
+    let meta_k_st = v.style(text_style(ink_muted(), 9.0, ui.FACE_MEDIUM))
+    let rev_v_st = v.style(tabular_style(accent_warm(), 9.5))
+    let hash_v_st = v.style(tabular_style(accent_warm(), 10.5))
+    let extra_col = if facts.unrecognized_extra_fields > 0u64 { accent_amber() } else { ink_muted() }
+    let extra_v_st = v.style(tabular_style(extra_col, 9.5))
+
+    let src_tone = gate_source_tone(s.gate_bundle_source)
+    let tree_lbl = if report.working_tree_clean { "CLEAN" } else { "DIRTY" }
+    let tree_tone = if report.working_tree_clean { tone_mint() } else { tone_fault() }
+
+    let unk_total = facts.receipts_unknown_or_interrupted + facts.receipts_malformed_or_unsupported
+    let exit_col = match report.decision {
+        .Allow => accent_mint(),
+        .Hold => accent_amber(),
+        .Block => accent_fault(),
+    }
+
+    let err_card_st = v.style(tinted_card_style(ui.Insets.xy(8.0, 5.0), tone_fault(), 5.0))
+    let err_txt_st = v.style(tabular_style(accent_fault(), 8.5))
+
+    let unc_base_card_st = v.style(card_style(ui.Insets.xy(8.0, 5.5), border_hairline()))
+    let unc_warn_card_st = v.style(card_style(ui.Insets.xy(8.0, 5.5), border_amber()))
+    let unc_tag_muted_st = v.style(tabular_style(ink_muted(), 8.0))
+    let unc_tag_amber_st = v.style(tabular_style(accent_amber(), 8.0))
+    let unc_txt_st = v.style(text_style(ink_primary(), 9.2, ui.FACE_REGULAR))
+    let foot_st = v.style(tabular_style(ink_muted(), 8.5))
+
+    v.col("gate_sidebar", ui.Box { w: .Fixed { pt: 340.0 }, h: .Fill, gap: 8.0 }) { mut v =>
+        // 1. Origin & Trust Boundary Banner (58 pt)
+        v.col("gate_origin_banner", ui.Box { w: .Fill, h: .Fixed { pt: 58.0 }, justify: .SpaceBetween, style: banner_st }) { mut v =>
+            v.row("gob_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("gob_origin", truncate_text(origin_label, 36u64), banner_title_st)
+                v.text("gob_ver", "SCHEMA v${report.schema_version}", banner_ver_st)
+            }
+            v.text("gob_sub", "Local format & revision check · no cryptographic attestation", banner_sub_st)
+        }
+
+        // 2. Observed Facts Card (252 pt)
+        v.col("gate_facts_card", ui.Box { w: .Fill, h: .Fixed { pt: 252.0 }, justify: .SpaceBetween, style: card_panel_st }) { mut v =>
+            v.row("gf_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("gf_title", "OBSERVED FACTS", sec_hdr_st)
+                draw_pill(mut v, "gf_src_pill", s.gate_bundle_source, src_tone, 8.0, ui.Insets.xy(5.5, 1.5))
+            }
+
+            v.col("gf_grid", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.row("gfg_r1", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                    draw_gate_metric_cell(mut v, "gm_req", "Required", "${facts.required_checks_total}", ink_primary())
+                    draw_gate_metric_cell(mut v, "gm_rcp", "Receipts", "${facts.receipts_total}", ink_primary())
+                }
+                v.row("gfg_r2", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                    let pass_col = if facts.checks_passed > 0u64 { accent_mint() } else { ink_primary() }
+                    let fail_col = if facts.checks_failed > 0u64 { accent_fault() } else { ink_primary() }
+                    draw_gate_metric_cell(mut v, "gm_pas", "Passed", "${facts.checks_passed}", pass_col)
+                    draw_gate_metric_cell(mut v, "gm_fal", "Failed", "${facts.checks_failed}", fail_col)
+                }
+                v.row("gfg_r3", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                    let stl_col = if facts.receipts_stale_or_wrong_rev > 0u64 { accent_fault() } else { ink_primary() }
+                    let dup_col = if facts.receipts_duplicate_or_conflict > 0u64 { accent_amber() } else { ink_primary() }
+                    draw_gate_metric_cell(mut v, "gm_stl", "Stale/Wrong", "${facts.receipts_stale_or_wrong_rev}", stl_col)
+                    draw_gate_metric_cell(mut v, "gm_dup", "Dup/Conflict", "${facts.receipts_duplicate_or_conflict}", dup_col)
+                }
+                v.row("gfg_r4", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween }) { mut v =>
+                    let unk_col = if unk_total > 0u64 { accent_amber() } else { ink_primary() }
+                    draw_gate_metric_cell(mut v, "gm_unk", "Unknown/Int", "$unk_total", unk_col)
+                    draw_gate_metric_cell(mut v, "gm_ext", "CLI Exit", "${report.exit_code}", exit_col)
+                }
+            }
+
+            v.col("gf_meta_box", ui.Box { w: .Fill, h: .Fixed { pt: 94.0 }, justify: .SpaceBetween, style: hash_box_st }) { mut v =>
+                v.row("gfm_r0", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("gfm_rev_k", "Candidate Rev", meta_k_st)
+                    v.row("gfm_rev_rhs", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                        v.text("gfm_rev_v", short_rev(report.candidate_revision), rev_v_st)
+                        draw_pill(mut v, "gfm_tree_p", tree_lbl, tree_tone, 7.5, ui.Insets.xy(4.5, 1.0))
+                    }
+                }
+                v.row("gfm_r1", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("gfm_ext_k", "Unrecognized Fields", meta_k_st)
+                    v.text("gfm_ext_v", "${facts.unrecognized_extra_fields} ignored", extra_v_st)
+                }
+                v.row("gfm_r2", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("gfm_hsh_k", "Report Hash", meta_k_st)
+                    v.text("gfm_hsh_v", "#${report.report_hash_hex}", hash_v_st)
+                }
+                v.row("gfm_r3", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.text("gfm_rep_k", "Repeat Eval", meta_k_st)
+                    match s.gate_repeat_verified {
+                        .Some(ok) => {
+                            let rp_tone = if ok { tone_mint() } else { tone_fault() }
+                            let rp_lbl = if ok { "HASH OK · DETERMINISTIC" } else { "HASH MISMATCH" }
+                            let rp_st = v.style(pill_tabular_style(rp_tone, 8.5, ui.Insets.xy(6.0, 1.5)))
+                            v.button_styled("gfm_rep_done_btn", rp_lbl, rp_st, .ReevaluateGate)
+                        },
+                        .None => {
+                            let rp_btn_st = v.style(tone_button_style(tone_warm(), 8.5, ui.Insets.xy(7.0, 1.5)))
+                            v.button_styled("gfm_rep_btn", "Repeat Eval [D]", rp_btn_st, .ReevaluateGate)
+                        },
+                    }
+                }
+            }
+        }
+
+        // 3. Uncertainty & Trust Caveats Card (372 pt, .Fill)
+        v.col("gate_uncertainty_card", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, style: card_panel_st }) { mut v =>
+            v.col("gu_top_col", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                v.col("gu_hdr_grp", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.row("gu_hdr_row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                        v.text("gu_title", "UNCERTAINTY & TRUST CAVEATS", unc_hdr_st)
+                        let unc_cnt_tone = if report.uncertainty.len() > 2u64 { tone_amber() } else { tone_neutral() }
+                        draw_pill(mut v, "gu_cnt_pill", "${report.uncertainty.len()} caveats", unc_cnt_tone, 8.5, ui.Insets.xy(5.5, 1.0))
+                    }
+                    v.text("gu_sub", "Epistemic limits & untrusted fields surfaced explicitly", unc_sub_st)
+                }
+
+                if s.gate_load_error is .Some(err_msg) {
+                    v.col("gu_load_err_card", ui.Box { w: .Fill, h: .Hug, style: err_card_st }) { mut v =>
+                        v.text_box(
+                            "gu_load_err_txt",
+                            "BUNDLE FALLBACK: ${truncate_text(err_msg, 72u64)}",
+                            .Fill,
+                            .Hug,
+                            err_txt_st,
+                        )
+                    }
+                }
+
+                let max_notes = if s.gate_load_error.is_some() { 3u64 } else { 4u64 }
+                let shown_notes = std.num.min(report.uncertainty.len(), max_notes)
+
+                v.col("gu_notes_list", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                    for ni in 0..shown_notes {
+                        let note = report.uncertainty[ni]
+                        let is_dynamic_warn = note.starts_with("Unrecognized") || note.starts_with("Unresolved")
+                        let u_card_st = if is_dynamic_warn { unc_warn_card_st } else { unc_base_card_st }
+                        let (tag_lbl, tag_st) = if note.starts_with("Local format") {
+                            ("NON-ATTESTATION BOUNDARY", unc_tag_muted_st)
+                        } else if note.starts_with("Receipts are only") {
+                            ("PRODUCER TRUST BOUNDARY", unc_tag_muted_st)
+                        } else if note.starts_with("Unrecognized") {
+                            ("UNTRUSTED EXTRA FIELDS IGNORED", unc_tag_amber_st)
+                        } else {
+                            ("UNRESOLVED CANDIDATE EVIDENCE", unc_tag_amber_st)
+                        }
+
+                        v.col_at("unc_card", ni, ui.Box {
+                            w: .Fill,
+                            h: .Hug,
+                            gap: 2.0,
+                            style: u_card_st,
+                        }) { mut v =>
+                            v.text("u_tag", tag_lbl, tag_st)
+                            v.text_box("u_txt", truncate_text(note, 165u64), .Fill, .Hug, unc_txt_st)
+                        }
+                    }
+
+                    if report.uncertainty.len() > shown_notes {
+                        v.text(
+                            "gu_more_notes",
+                            "(+${report.uncertainty.len() - shown_notes} additional caveat(s) in report)",
+                            foot_st,
+                        )
+                    }
+                }
+            }
+
+            v.text("gu_footer", "Exit contract: 0 = ALLOW · 1 = BLOCK · 3 = HOLD", foot_st)
+        }
+    }
+}

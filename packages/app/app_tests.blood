@@ -1,0 +1,901 @@
+namespace chaos.app
+
+priv fn assert_rect_within_window(w: ui.Scene<Msg>, id: ui.Id) {
+    let .Some(r) = w.rect_of(id) else {
+        assert false
+        return
+    }
+    assert r.w > 0.0
+    assert r.h > 0.0
+    assert r.x >= -0.01
+    assert r.y >= -0.01
+    assert r.x + r.w <= 1280.01
+    assert r.y + r.h <= 820.01
+}
+
+test "headless 1280x820 initial render fits all panels with zero dropped canvas strokes" {
+    let state = default_app_state()
+    let scene = ui.Scene.open<Msg>(512u64, 1280.0, 820.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    let _ = scene.step_outline_with(state, mut shell, text, draw_app)
+    assert shell.presented == 1u64
+    assert shell.quads > 20u64
+    assert shell.strokes > 0u64
+    assert scene.node_count() > 80u64
+
+    let root = ui.key("root")
+    assert_rect_within_window(scene, root)
+    assert_rect_within_window(scene, root.child("header_bar"))
+    assert_rect_within_window(scene, root.child("control_strip"))
+    let ws = root.child("workspace")
+    assert_rect_within_window(scene, ws)
+    let left = ws.child("left_mission_col")
+    assert_rect_within_window(scene, left.child("topology_panel"))
+    assert_rect_within_window(scene, left.child("timeline_panel"))
+    assert_rect_within_window(scene, left.child("inspector_panel"))
+    assert_rect_within_window(scene, ws.child("mission_sidebar"))
+
+    // Verify canvas painters never drop strokes across all 7 scenarios at start, fault, and end.
+    for sc in chaos.sim.all_scenarios() {
+        let s = new_app_state(sc, sc.default_seed())
+        let end_idx = last_step_index(s)
+        let fault_idx = std.num.min(chaos.sim.first_fault_step(s.trace), end_idx)
+        let steps: Vec<u64> = [0u64, fault_idx, end_idx]
+        for st_idx in steps {
+            set_step_clamped(mut s, st_idx)
+            let snap = chaos.sim.snapshot_at(s.trace, s.step)
+
+            let topo_ctx_anim = ui.canvas.Ctx.new(ui.Rect { x: 0.0, y: 0.0, w: 876.0, h: 182.0 }, 250000000u64)
+            paint_topology_wires(mut topo_ctx_anim, snap, true)
+            assert topo_ctx_anim.len() > 0u64
+            assert topo_ctx_anim.dropped() == 0u64
+
+            let topo_ctx_still = ui.canvas.Ctx.new(ui.Rect { x: 0.0, y: 0.0, w: 876.0, h: 182.0 }, 250000000u64)
+            paint_topology_wires(mut topo_ctx_still, snap, false)
+            assert topo_ctx_still.len() > 0u64
+            assert topo_ctx_still.dropped() == 0u64
+
+            let tl_ctx = ui.canvas.Ctx.new(ui.Rect { x: 0.0, y: 0.0, w: 762.0, h: 128.0 }, 0u64)
+            paint_timeline_rails(mut tl_ctx, s, 762.0, 128.0)
+            assert tl_ctx.len() > 0u64
+            assert tl_ctx.dropped() == 0u64
+        }
+    }
+}
+
+test "playback stepping, fault jump, end jump, reset, and event selection stay synchronized" {
+    let s = default_app_state()
+    assert s.scenario == .QuotaExhaustion
+    assert s.seed == 42u64
+    assert s.step == 0u64
+    assert s.selected_seq == s.trace.events[0].seq
+
+    let cmds = ui.Cmds.new<Msg>()
+    cmds = update_state(mut s, .StepForward, move cmds)
+    assert s.step == 1u64
+    assert s.selected_seq == s.trace.events[1].seq
+
+    cmds = update_state(mut s, .StepBack, move cmds)
+    assert s.step == 0u64
+    assert s.selected_seq == s.trace.events[0].seq
+
+    // StepBack at 0 clamps cleanly at 0
+    cmds = update_state(mut s, .StepBack, move cmds)
+    assert s.step == 0u64
+
+    let expected_fault = chaos.sim.first_fault_step(s.trace)
+    cmds = update_state(mut s, .JumpFault, move cmds)
+    assert s.step == expected_fault
+    assert s.selected_seq == s.trace.events[expected_fault].seq
+
+    let expected_end = s.trace.events.len() - 1
+    cmds = update_state(mut s, .JumpEnd, move cmds)
+    assert s.step == expected_end
+    assert s.selected_seq == s.trace.events[expected_end].seq
+
+    // StepForward at end clamps cleanly at end
+    cmds = update_state(mut s, .StepForward, move cmds)
+    assert s.step == expected_end
+
+    // SelectEvent jumps step and selected_seq
+    cmds = update_state(mut s, Msg.SelectEvent { seq: 3u64 }, move cmds)
+    assert s.step == 3u64
+    assert s.selected_seq == 3u64
+
+    cmds = update_state(mut s, .Reset, move cmds)
+    assert s.step == 0u64
+    assert s.selected_seq == 0u64
+}
+
+test "switching scenario, bumping seed, verifying replay, and toggling reduced motion work cleanly" {
+    let s = default_app_state()
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Verify replay on initial scenario
+    assert s.replay_verified == .None
+    cmds = update_state(mut s, .VerifyReplay, move cmds)
+    assert s.replay_verified == .Some(true)
+
+    // Advance step then switch scenario -> updates trace.scenario_id, resets step, clears replay_verified
+    cmds = update_state(mut s, .JumpEnd, move cmds)
+    assert s.step > 0u64
+    cmds = update_state(mut s, Msg.SelectScenario { id: .WorkerCrash }, move cmds)
+    assert s.scenario == .WorkerCrash
+    assert s.trace.scenario_id == "worker_crash"
+    assert s.step == 0u64
+    assert s.selected_seq == 0u64
+    assert s.replay_verified == .None
+
+    // Verify again, then bump seed -> changes trace hash and clears replay_verified
+    cmds = update_state(mut s, .VerifyReplay, move cmds)
+    assert s.replay_verified == .Some(true)
+    let hash_before = s.trace.summary.trace_hash_hex.clone()
+    let seed_before = s.seed
+    cmds = update_state(mut s, Msg.BumpSeed { delta: 1 }, move cmds)
+    assert s.seed == seed_before + 1u64
+    assert s.trace.summary.trace_hash_hex != hash_before
+    assert s.replay_verified == .None
+
+    // ResetSeedDefault restores default seed & canonical hash
+    cmds = update_state(mut s, .ResetSeedDefault, move cmds)
+    assert s.seed == seed_before
+    assert s.trace.summary.trace_hash_hex == hash_before
+
+    // Reduced motion toggle
+    assert !s.reduced_motion
+    cmds = update_state(mut s, .ToggleReducedMotion, move cmds)
+    assert s.reduced_motion
+    cmds = update_state(mut s, .ToggleReducedMotion, move cmds)
+    assert !s.reduced_motion
+}
+
+test "headless Scene keyboard shortcuts drive UI state and re-render cleanly" {
+    let s = default_app_state()
+    let scene = ui.Scene.open<Msg>(512u64, 1280.0, 820.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+
+    // Right arrow -> StepForward
+    scene.input_with(mut s, ui.Input.Key { key: .Right }, draw_app, update_state)
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+    assert s.step == 1u64
+
+    // 'f' -> JumpFault
+    scene.input_with(mut s, ui.Input.Key { key: .Char { ch: 102u32 } }, draw_app, update_state)
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+    assert s.step == chaos.sim.first_fault_step(s.trace)
+
+    // 'd' -> VerifyReplay
+    scene.input_with(mut s, ui.Input.Key { key: .Char { ch: 100u32 } }, draw_app, update_state)
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+    assert s.replay_verified == .Some(true)
+
+    // 'm' -> ToggleReducedMotion
+    scene.input_with(mut s, ui.Input.Key { key: .Char { ch: 109u32 } }, draw_app, update_state)
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+    assert s.reduced_motion
+
+    // '7' -> BudgetExhaustion
+    scene.input_with(mut s, ui.Input.Key { key: .Char { ch: 55u32 } }, draw_app, update_state)
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+    assert s.scenario == .BudgetExhaustion
+    assert s.trace.scenario_id == "budget_exhaustion"
+    assert s.step == 0u64
+
+    // 'e' -> JumpEnd on BudgetExhaustion (halted state renders cleanly)
+    scene.input_with(mut s, ui.Input.Key { key: .Char { ch: 101u32 } }, draw_app, update_state)
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+    assert s.step == s.trace.events.len() - 1
+    assert shell.presented >= 2u64
+}
+
+test "play timer schedules ticks and auto-pauses on the final step" {
+    let s = default_app_state()
+    let cmds = ui.Cmds.new<Msg>()
+    cmds = update_state(mut s, .TogglePlay, move cmds)
+    assert s.playing
+    assert cmds.len() == 1u64
+
+    let guard: u64 = 0
+    while s.playing && guard < 100u64 {
+        let tick_cmds = ui.Cmds.new<Msg>()
+        let active_gen = s.play_gen
+        tick_cmds = update_state(mut s, Msg.TickPlay { gen: active_gen }, move tick_cmds)
+        if s.step < last_step_index(s) {
+            assert s.playing
+            assert tick_cmds.len() == 1u64
+        } else {
+            assert !s.playing
+            assert tick_cmds.is_empty()
+        }
+        guard += 1u64
+    }
+    assert !s.playing
+    assert s.step == last_step_index(s)
+}
+
+test "Gate 2 regressions: play generation guard, saturating seed, retry vs failover badge, max seed render, bounded inspector" {
+    // 1. Rapid pause/resume ignores stale TickPlay from previous session.
+    let s = default_app_state()
+    let c1 = ui.Cmds.new<Msg>()
+    c1 = update_state(mut s, .TogglePlay, move c1)
+    let stale_gen = s.play_gen
+    let c2 = ui.Cmds.new<Msg>()
+    c2 = update_state(mut s, .TogglePlay, move c2)
+    assert !s.playing
+    let c3 = ui.Cmds.new<Msg>()
+    c3 = update_state(mut s, .TogglePlay, move c3)
+    assert s.playing && s.play_gen != stale_gen
+    let c4 = ui.Cmds.new<Msg>()
+    c4 = update_state(mut s, Msg.TickPlay { gen: stale_gen }, move c4)
+    assert s.step == 0u64 && c4.is_empty()
+    let c5 = ui.Cmds.new<Msg>()
+    c5 = update_state(mut s, Msg.TickPlay { gen: s.play_gen }, move c5)
+    assert s.step == 1u64 && c5.len() == 1u64
+
+    // 2. BumpSeed saturates cleanly at u64::MAX and 0 without trapping.
+    let max_state = new_app_state(.QuotaExhaustion, std.u64.MAX)
+    let c6 = ui.Cmds.new<Msg>()
+    c6 = update_state(mut max_state, Msg.BumpSeed { delta: 1 }, move c6)
+    assert max_state.seed == std.u64.MAX
+    let zero_state = new_app_state(.QuotaExhaustion, 0u64)
+    let c7 = ui.Cmds.new<Msg>()
+    c7 = update_state(mut zero_state, Msg.BumpSeed { delta: -1 }, move c7)
+    assert zero_state.seed == 0u64
+
+    // 3. Max u64 seed renders cleanly inside 1280x820 bounds with non-overlapping header clusters.
+    let scene = ui.Scene.open<Msg>(512u64, 1280.0, 820.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(max_state, mut shell, text, draw_app)
+    let hdr = ui.key("root").child("header_bar")
+    assert_rect_within_window(scene, hdr)
+    let brand_id = hdr.child("brand_cluster")
+    let tabs_id = hdr.child("scenario_tabs")
+    let seed_id = hdr.child("seed_rm_cluster")
+    assert_rect_inside(scene, brand_id, hdr)
+    assert_rect_inside(scene, tabs_id, hdr)
+    assert_rect_inside(scene, seed_id, hdr)
+    let .Some(brand_r) = scene.rect_of(brand_id) else {
+        assert false
+        return
+    }
+    let .Some(tabs_r) = scene.rect_of(tabs_id) else {
+        assert false
+        return
+    }
+    let .Some(seed_r) = scene.rect_of(seed_id) else {
+        assert false
+        return
+    }
+    assert brand_r.x + brand_r.w <= tabs_r.x + 0.5
+    assert tabs_r.x + tabs_r.w <= seed_r.x + 0.5
+    assert_rect_within_window(scene, ui.key("root").child("workspace").child("mission_sidebar"))
+
+    // 4. Same-worker retry displays RECOVERING · RETRY, not FAILOVER.
+    let delayed = new_app_state(.DelayedService, 108u64)
+    let ds_retry: u64 = 0
+    for i in 0..delayed.trace.events.len() {
+        if delayed.trace.events[i].kind == .RetryScheduled { ds_retry = i; break }
+    }
+    let ds_snap = chaos.sim.snapshot_at(delayed.trace, ds_retry)
+    let (ds_lbl, _) = outcome_badge_info(ds_snap, delayed.trace.summary.scenario_outcome, has_accepted_failover_through(delayed.trace, ds_retry))
+    assert ds_lbl == "RECOVERING · RETRY"
+
+    let budget = new_app_state(.BudgetExhaustion, 509u64)
+    let bg_retry: u64 = 0
+    for i in 0..budget.trace.events.len() {
+        if budget.trace.events[i].kind == .RetryScheduled { bg_retry = i; break }
+    }
+    let bg_snap = chaos.sim.snapshot_at(budget.trace, bg_retry)
+    let (bg_lbl, _) = outcome_badge_info(bg_snap, budget.trace.summary.scenario_outcome, has_accepted_failover_through(budget.trace, bg_retry))
+    assert bg_lbl == "RECOVERING · RETRY"
+
+    let quota = new_app_state(.QuotaExhaustion, 42u64)
+    let q_fo: u64 = 0
+    for i in 0..quota.trace.events.len() {
+        if quota.trace.events[i].kind == .FailoverAssigned { q_fo = i; break }
+    }
+    let q_snap = chaos.sim.snapshot_at(quota.trace, q_fo)
+    let (q_lbl, _) = outcome_badge_info(q_snap, quota.trace.summary.scenario_outcome, has_accepted_failover_through(quota.trace, q_fo))
+    assert q_lbl == "RECOVERING · FAILOVER"
+
+    // 5. Bounded 5-row Inspector window always keeps selected_seq visible inside inspector_panel.
+    let insp_steps: Vec<u64> = [0u64, chaos.sim.first_fault_step(quota.trace), 10u64, last_step_index(quota)]
+    for st_idx in insp_steps {
+        set_step_clamped(mut quota, st_idx)
+        scene.invalidate()
+        let _ = scene.step_outline_with(quota, mut shell, text, draw_app)
+        let win_id = ui.key("root").child("workspace").child("left_mission_col").child("inspector_panel").child("insp_event_window")
+        let .Some(win_r) = scene.rect_of(win_id) else {
+            assert false
+            return
+        }
+        assert win_r.h > 0.0
+        let total_ev = quota.trace.events.len()
+        let win_start = if total_ev <= 5u64 || quota.step <= 2u64 {
+            0u64
+        } else if quota.step + 2u64 >= total_ev {
+            total_ev - 5u64
+        } else {
+            quota.step - 2u64
+        }
+        let win_end = std.num.min(win_start + 5u64, total_ev)
+        assert quota.step >= win_start && quota.step < win_end
+        let row_id = win_id.child("ev_trace_row").index(quota.step)
+        let .Some(row_r) = scene.rect_of(row_id) else {
+            assert false
+            return
+        }
+        assert row_r.y >= win_r.y - 0.5
+        assert row_r.y + row_r.h <= win_r.y + win_r.h + 0.5
+    }
+}
+
+test "parse_startup_state handles scenario, seed, step fault/end/index, reduced-motion, and headless flags" {
+    let s_fault = parse_startup_state([
+        "--scenario", "conflicting_writes",
+        "--seed", "999",
+        "--step", "fault",
+        "--reduced-motion",
+        "--headless-render", "/tmp/shot-fault.png",
+        "--frames", "4",
+    ])
+    assert s_fault.scenario == .ConflictingWrites
+    assert s_fault.trace.scenario_id == "conflicting_writes"
+    assert s_fault.seed == 999u64
+    assert s_fault.reduced_motion
+    assert s_fault.step == chaos.sim.first_fault_step(s_fault.trace)
+    assert s_fault.selected_seq == s_fault.trace.events[s_fault.step].seq
+
+    let s_end = parse_startup_state([
+        "--headless-render", "foo.png",
+        "--frames", "4",
+        "--scenario", "budget_exhaustion",
+        "--step", "end",
+    ])
+    assert s_end.scenario == .BudgetExhaustion
+    assert s_end.seed == chaos.sim.ScenarioId.BudgetExhaustion.default_seed()
+    assert !s_end.reduced_motion
+    assert s_end.step == s_end.trace.events.len() - 1
+
+    let s_num = parse_startup_state(["--scenario", "normal_pass", "--step", "2"])
+    assert s_num.scenario == .NormalPass
+    assert s_num.step == 2u64
+}
+
+priv fn assert_rect_inside(w: ui.Scene<Msg>, child_id: ui.Id, parent_id: ui.Id) {
+    assert_rect_within_window(w, child_id)
+    assert_rect_within_window(w, parent_id)
+    let .Some(cr) = w.rect_of(child_id) else {
+        assert false
+        return
+    }
+    let .Some(pr) = w.rect_of(parent_id) else {
+        assert false
+        return
+    }
+    assert cr.x >= pr.x - 0.5
+    assert cr.y >= pr.y - 0.5
+    assert cr.x + cr.w <= pr.x + pr.w + 0.5
+    assert cr.y + cr.h <= pr.y + pr.h + 0.5
+}
+
+priv fn assert_gate_layout_fits(scene: ui.Scene<Msg>, s: AppState) {
+    let root = ui.key("root")
+    assert_rect_within_window(scene, root)
+
+    let hdr = root.child("header_bar")
+    assert_rect_within_window(scene, hdr)
+    assert_rect_inside(scene, hdr.child("brand_cluster"), hdr)
+    assert_rect_inside(scene, hdr.child("gate_case_tabs"), hdr)
+    assert_rect_inside(scene, hdr.child("gate_rm_cluster"), hdr)
+
+    let strip = root.child("control_strip")
+    assert_rect_within_window(scene, strip)
+    assert_rect_inside(scene, strip.child("btn_gate_prev"), strip)
+    assert_rect_inside(scene, strip.child("btn_gate_next"), strip)
+    assert_rect_inside(scene, strip.child("btn_gate_reeval"), strip)
+    assert_rect_inside(scene, strip.child("gate_case_counter"), strip)
+    assert_rect_inside(scene, strip.child("gate_bundle_pill"), strip)
+    assert_rect_inside(scene, strip.child("gate_kbd_hints"), strip)
+    if s.gate_load_error.is_some() {
+        assert_rect_inside(scene, strip.child("gate_load_err_pill"), strip)
+    }
+
+    let ws = root.child("workspace")
+    assert_rect_within_window(scene, ws)
+
+    let main_col = ws.child("gate_main_col")
+    assert_rect_inside(scene, main_col, ws)
+
+    let cmp = main_col.child("gate_compare_panel")
+    assert_rect_inside(scene, cmp, main_col)
+    assert_rect_inside(scene, cmp.child("cmp_hdr_block"), cmp)
+    let cards_row = cmp.child("cmp_cards_row")
+    assert_rect_inside(scene, cards_row, cmp)
+    let naive_card = cards_row.child("gate_naive_card")
+    let bound_card = cards_row.child("gate_bound_card")
+    assert_rect_inside(scene, naive_card, cards_row)
+    assert_rect_inside(scene, bound_card, cards_row)
+    assert_rect_inside(scene, naive_card.child("naive_expl_box").child("naive_expl_txt"), naive_card.child("naive_expl_box"))
+    assert_rect_inside(scene, bound_card.child("bound_sha_box").child("bound_full_rev"), bound_card.child("bound_sha_box"))
+
+    let mtx = main_col.child("gate_matrix_panel")
+    assert_rect_inside(scene, mtx, main_col)
+    assert_rect_inside(scene, mtx.child("mtx_hdr"), mtx)
+    assert_rect_inside(scene, mtx.child("mtx_tbl_hdr"), mtx)
+    assert_rect_inside(scene, mtx.child("mtx_checks_box"), mtx)
+    assert_rect_inside(scene, mtx.child("mtx_rej_hdr"), mtx)
+    assert_rect_inside(scene, mtx.child("mtx_rej_box"), mtx)
+
+    let rsn = main_col.child("gate_reasons_panel")
+    assert_rect_inside(scene, rsn, main_col)
+    assert_rect_inside(scene, rsn.child("rsn_hdr"), rsn)
+    assert_rect_inside(scene, rsn.child("rsn_list_box"), rsn)
+    let na_card = rsn.child("gate_next_action_card")
+    assert_rect_inside(scene, na_card, rsn)
+    assert_rect_inside(scene, na_card.child("na_val"), na_card)
+
+    let side = ws.child("gate_sidebar")
+    assert_rect_inside(scene, side, ws)
+    assert_rect_inside(scene, side.child("gate_origin_banner"), side)
+    let facts_card = side.child("gate_facts_card")
+    assert_rect_inside(scene, facts_card, side)
+    assert_rect_inside(scene, facts_card.child("gf_grid"), facts_card)
+    assert_rect_inside(scene, facts_card.child("gf_meta_box"), facts_card)
+
+    let unc_card = side.child("gate_uncertainty_card")
+    assert_rect_inside(scene, unc_card, side)
+    let top_col = unc_card.child("gu_top_col")
+    let footer = unc_card.child("gu_footer")
+    assert_rect_inside(scene, top_col, unc_card)
+    assert_rect_inside(scene, footer, unc_card)
+    if scene.rect_of(top_col) is .Some(tr) {
+        if scene.rect_of(footer) is .Some(fr) {
+            assert tr.y + tr.h <= fr.y + 0.5
+        }
+    }
+}
+
+test "SwitchMode and Tab key toggle between ChaosReplay and ReleaseGate and pause playback" {
+    let s = default_app_state()
+    assert s.mode == .ChaosReplay
+
+    // Start playback in ChaosReplay, then SwitchMode -> pauses playback and invalidates stale TickPlay.
+    let cmds = ui.Cmds.new<Msg>()
+    cmds = update_state(mut s, .TogglePlay, move cmds)
+    assert s.playing
+    let old_gen = s.play_gen
+
+    cmds = update_state(mut s, Msg.SwitchMode { mode: .ReleaseGate }, move cmds)
+    assert s.mode == .ReleaseGate
+    assert !s.playing
+    assert s.play_gen != old_gen
+
+    // Stale tick from before SwitchMode does not advance step.
+    cmds = update_state(mut s, Msg.TickPlay { gen: old_gen }, move cmds)
+    assert s.step == 0u64
+
+    // Switch back to ChaosReplay, start playback, and press Tab inside Scene -> toggles to ReleaseGate & pauses.
+    cmds = update_state(mut s, Msg.SwitchMode { mode: .ChaosReplay }, move cmds)
+    assert s.mode == .ChaosReplay
+    cmds = update_state(mut s, .TogglePlay, move cmds)
+    assert s.playing
+
+    let scene = ui.Scene.open<Msg>(512u64, 1280.0, 820.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+    scene.input_with(mut s, ui.Input.Key { key: .Tab }, draw_app, update_state)
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+    assert s.mode == .ReleaseGate
+    assert !s.playing
+    assert_gate_layout_fits(scene, s)
+
+    // ReleaseGate keyboard shortcuts: Right/Left, 1..5, 'd' (ReevaluateGate), 'm' (RM), Tab back to ChaosReplay.
+    scene.input_with(mut s, ui.Input.Key { key: .Right }, draw_app, update_state)
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+    assert s.gate_case_idx == 1u64
+
+    scene.input_with(mut s, ui.Input.Key { key: .Left }, draw_app, update_state)
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+    assert s.gate_case_idx == 0u64
+
+    // '5' -> case index 4 (edge_duplicate_unknown)
+    scene.input_with(mut s, ui.Input.Key { key: .Char { ch: 53u32 } }, draw_app, update_state)
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+    assert s.gate_case_idx == 4u64
+    assert s.gate_repeat_verified == .None
+
+    // 'd' -> ReevaluateGate verifies deterministic hash
+    let hash_before = s.gate_report.report_hash_hex.clone()
+    scene.input_with(mut s, ui.Input.Key { key: .Char { ch: 100u32 } }, draw_app, update_state)
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+    assert s.gate_repeat_verified == .Some(true)
+    assert s.gate_report.report_hash_hex == hash_before
+    assert_gate_layout_fits(scene, s)
+
+    // Tab toggles back to ChaosReplay cleanly
+    scene.input_with(mut s, ui.Input.Key { key: .Tab }, draw_app, update_state)
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+    assert s.mode == .ChaosReplay
+    assert_rect_within_window(scene, ui.key("root").child("workspace").child("left_mission_col").child("topology_panel"))
+}
+
+test "Release Gate renders all 5 builtin and factory_demo_bundle cases inside 1280x820 with expected verdicts" {
+    let scene = ui.Scene.open<Msg>(512u64, 1280.0, 820.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    // 1. All 5 cases in builtin_demo_bundle()
+    let s_builtin = parse_startup_state(["--mode", "gate"])
+    assert s_builtin.mode == .ReleaseGate
+    assert s_builtin.gate_bundle_source == "SIMULATED FALLBACK"
+    assert s_builtin.gate_bundle.cases.len() == 5u64
+
+    for idx in 0..s_builtin.gate_bundle.cases.len() {
+        set_gate_case_clamped(mut s_builtin, idx)
+        scene.invalidate()
+        let _ = scene.step_outline_with(s_builtin, mut shell, text, draw_app)
+        assert_gate_layout_fits(scene, s_builtin)
+    }
+
+    // 2. All 5 cases in real fixtures/factory_demo_bundle.json + exact verdict & determinism assertions
+    provide { std.sys.SystemFs } {
+        let s_real = parse_startup_state_with_bundle([
+            "--mode", "gate",
+            "--gate-bundle", "fixtures/factory_demo_bundle.json",
+        ])
+        assert s_real.mode == .ReleaseGate
+        assert s_real.gate_bundle_source == "IMPORTED BUNDLE"
+        assert s_real.gate_load_error.is_none()
+        assert s_real.gate_bundle.cases.len() == 5u64
+
+        for idx in 0..s_real.gate_bundle.cases.len() {
+            set_gate_case_clamped(mut s_real, idx)
+            let case_id = s_real.gate_bundle.cases[idx].case_id.clone()
+            let rep = s_real.gate_report
+
+            if case_id == "stale_after_change" {
+                assert rep.naive_baseline.naive_allows
+                assert rep.naive_baseline.diverges_from_gate
+                assert rep.decision == .Hold
+                assert rep.exit_code == 3u8
+            } else if case_id == "current_fail" {
+                assert rep.decision == .Block
+                assert rep.exit_code == 1u8
+            } else if case_id == "current_pass" {
+                assert rep.decision == .Allow
+                assert rep.exit_code == 0u8
+            } else if case_id == "edge_duplicate_unknown" {
+                assert rep.decision == .Hold
+                assert rep.exit_code == 3u8
+                assert rep.observed_facts.unrecognized_extra_fields > 0u64
+            }
+
+            // Render before and after ReevaluateGate to verify both button/pill states fit 1280x820.
+            scene.invalidate()
+            let _ = scene.step_outline_with(s_real, mut shell, text, draw_app)
+            assert_gate_layout_fits(scene, s_real)
+
+            let initial_hash = s_real.gate_report.report_hash_hex.clone()
+            let cmds = ui.Cmds.new<Msg>()
+            cmds = update_state(mut s_real, .ReevaluateGate, move cmds)
+            assert s_real.gate_repeat_verified == .Some(true)
+            assert s_real.gate_report.report_hash_hex == initial_hash
+
+            scene.invalidate()
+            let _ = scene.step_outline_with(s_real, mut shell, text, draw_app)
+            assert_gate_layout_fits(scene, s_real)
+        }
+    }
+}
+
+test "parse_startup_state_with_bundle handles imported bundle, case slug/index, headless flags, and fallback errors" {
+    provide { std.sys.SystemFs } {
+        let s_imp = parse_startup_state_with_bundle([
+            "--mode", "gate",
+            "--gate-bundle", "fixtures/factory_demo_bundle.json",
+            "--case", "stale_after_change",
+            "--headless-render", "/tmp/x.png",
+            "--frames", "4",
+        ])
+        assert s_imp.mode == .ReleaseGate
+        assert s_imp.gate_bundle_source == "IMPORTED BUNDLE"
+        assert s_imp.gate_load_error.is_none()
+        assert s_imp.gate_case_idx == 1u64
+        assert s_imp.gate_bundle.cases[s_imp.gate_case_idx].case_id == "stale_after_change"
+        assert s_imp.gate_report.decision == .Hold
+        assert s_imp.gate_report.exit_code == 3u8
+        assert s_imp.gate_report.naive_baseline.naive_allows
+        assert s_imp.gate_report.naive_baseline.diverges_from_gate
+
+        // 0-based numeric --case index also resolves cleanly
+        let s_idx = parse_startup_state_with_bundle([
+            "--mode", "gate",
+            "--gate-bundle", "fixtures/factory_demo_bundle.json",
+            "--case", "3",
+        ])
+        assert s_idx.gate_case_idx == 3u64
+        assert s_idx.gate_bundle.cases[s_idx.gate_case_idx].case_id == "current_pass"
+        assert s_idx.gate_report.decision == .Allow
+        assert s_idx.gate_report.exit_code == 0u8
+
+        // Nonexistent bundle path populates gate_load_error and falls back to SIMULATED FALLBACK
+        let s_missing = parse_startup_state_with_bundle([
+            "--mode", "gate",
+            "--gate-bundle", "fixtures/does_not_exist_bundle.json",
+            "--case", "current_fail",
+        ])
+        assert s_missing.mode == .ReleaseGate
+        assert s_missing.gate_bundle_source == "SIMULATED FALLBACK"
+        assert s_missing.gate_load_error.is_some()
+        assert s_missing.gate_case_idx == 2u64
+        assert s_missing.gate_report.decision == .Block
+        assert s_missing.gate_report.exit_code == 1u8
+
+        // Render fallback warning state inside 1280x820 to prove warning pills/cards never overflow.
+        let scene = ui.Scene.open<Msg>(512u64, 1280.0, 820.0)
+        defer scene.close()
+        let shell = ui.FakeShell {}
+        let text = ui.OutlineText {}
+        let _ = scene.step_outline_with(s_missing, mut shell, text, draw_app)
+        assert_gate_layout_fits(scene, s_missing)
+    }
+}
+
+test "gate_matrix_badge_info distinguishes dirty candidate, invalid policy, conflict, failure, stale, and pass" {
+    let base_cand = chaos.gate.CandidateSpec {
+        schema_version: 1u64,
+        project_id: "fictional-ledger",
+        candidate_revision: "rev2",
+        working_tree_clean: true,
+        source_origin: "test-source",
+        required_checks: [
+            chaos.gate.RequiredCheck { check_id: "unit-tests", kind: "test", allowed_producers: ["test-runner"] },
+            chaos.gate.RequiredCheck { check_id: "demo-review", kind: "review", allowed_producers: ["review-runner"] },
+        ],
+    }
+    let pass_unit = chaos.gate.EvidenceReceipt {
+        schema_version: 1u64, receipt_id: "u1", check_id: "unit-tests", kind: "test", status: "passed",
+        project_id: "fictional-ledger", revision: "rev2", working_tree_clean: true,
+        producer: "test-runner", source_origin: "test-source", origin: "TEST",
+        recorded_at_utc: "2026-12-27T00:00:00Z", summary: "ok", artifact_ref: "a.txt",
+    }
+    let pass_rev = chaos.gate.EvidenceReceipt {
+        schema_version: 1u64, receipt_id: "r1", check_id: "demo-review", kind: "review", status: "passed",
+        project_id: "fictional-ledger", revision: "rev2", working_tree_clean: true,
+        producer: "review-runner", source_origin: "test-source", origin: "TEST",
+        recorded_at_utc: "2026-12-27T00:00:00Z", summary: "ok", artifact_ref: "b.txt",
+    }
+
+    // Clean pass
+    let rep_pass = chaos.gate.evaluate_gate_clean(base_cand, [pass_unit.clone(), pass_rev.clone()])
+    let (lbl_pass, _) = gate_matrix_badge_info(rep_pass)
+    assert lbl_pass == "ALL RECEIPTS SHA-MATCHED"
+
+    // Dirty candidate with two passing receipts must NOT display REQUIRED CHECK FAILED
+    let dirty_cand = base_cand.clone()
+    dirty_cand.working_tree_clean = false
+    let rep_dirty = chaos.gate.evaluate_gate_clean(dirty_cand, [pass_unit.clone(), pass_rev.clone()])
+    assert rep_dirty.decision == .Block
+    assert rep_dirty.observed_facts.checks_passed == 2u64
+    assert rep_dirty.observed_facts.checks_failed == 0u64
+    let (lbl_dirty, _) = gate_matrix_badge_info(rep_dirty)
+    assert lbl_dirty == "CANDIDATE DIRTY TREE"
+
+    // Render dirty candidate state inside 1280x820 bounds
+    let s_dirty = default_app_state()
+    s_dirty.mode = .ReleaseGate
+    s_dirty.gate_report = rep_dirty
+    let scene = ui.Scene.open<Msg>(512u64, 1280.0, 820.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(s_dirty, mut shell, text, draw_app)
+    assert_gate_layout_fits(scene, s_dirty)
+
+    // Invalid candidate policy
+    let bad_cand = base_cand.clone()
+    bad_cand.source_origin = ""
+    let (lbl_pol, _) = gate_matrix_badge_info(chaos.gate.evaluate_gate_clean(bad_cand, [pass_unit.clone(), pass_rev.clone()]))
+    assert lbl_pol == "INVALID CANDIDATE POLICY"
+
+    // Conflicting check receipts
+    let fail_unit = pass_unit.clone()
+    fail_unit.receipt_id = "u2"
+    fail_unit.status = "failed"
+    let (lbl_conf, _) = gate_matrix_badge_info(chaos.gate.evaluate_gate_clean(base_cand, [pass_unit.clone(), fail_unit.clone(), pass_rev.clone()]))
+    assert lbl_conf == "CONFLICTING CHECK RECEIPTS"
+
+    // Required check failed
+    let (lbl_fail, _) = gate_matrix_badge_info(chaos.gate.evaluate_gate_clean(base_cand, [fail_unit.clone(), pass_rev.clone()]))
+    assert lbl_fail == "REQUIRED CHECK FAILED"
+
+    // Stale revision mismatch
+    let stale_unit = pass_unit.clone()
+    stale_unit.revision = "rev1"
+    let (lbl_stale, _) = gate_matrix_badge_info(chaos.gate.evaluate_gate_clean(base_cand, [stale_unit, pass_rev]))
+    assert lbl_stale == "REV MISMATCH DETECTED"
+}
+
+test "parse_startup_state_with_bundle loads local candidate, single receipt, and receipt dir via MemFs" {
+    let base_cand = chaos.gate.CandidateSpec {
+        schema_version: 1u64,
+        project_id: "local-demo",
+        candidate_revision: "rev2",
+        working_tree_clean: true,
+        source_origin: "local-ci-demo",
+        required_checks: [
+            chaos.gate.RequiredCheck { check_id: "unit-tests", kind: "test", allowed_producers: ["junit"] },
+            chaos.gate.RequiredCheck { check_id: "peer-review", kind: "review", allowed_producers: ["reviewer"] },
+        ],
+    }
+    let unit_ok = chaos.gate.EvidenceReceipt {
+        schema_version: 1u64, receipt_id: "u1", check_id: "unit-tests", kind: "test", status: "passed",
+        project_id: "local-demo", revision: "rev2", working_tree_clean: true,
+        producer: "junit", source_origin: "local-ci-demo", origin: "LOCAL",
+        recorded_at_utc: "2026-12-27T00:00:00Z", summary: "ok", artifact_ref: "junit.xml",
+    }
+    let rev_ok = chaos.gate.EvidenceReceipt {
+        schema_version: 1u64, receipt_id: "r1", check_id: "peer-review", kind: "review", status: "passed",
+        project_id: "local-demo", revision: "rev2", working_tree_clean: true,
+        producer: "reviewer", source_origin: "local-ci-demo", origin: "LOCAL",
+        recorded_at_utc: "2026-12-27T00:00:00Z", summary: "ok", artifact_ref: "review.txt",
+    }
+    let unit_stale = unit_ok.clone()
+    unit_stale.revision = "rev1"
+
+    let scene = ui.Scene.open<Msg>(512u64, 1280.0, 820.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    provide { std.sys.MemFs } {
+        let unit_fail = unit_ok.clone()
+        unit_fail.receipt_id = "u_fail"
+        unit_fail.status = "failed"
+        std.sys.Fs.create_dir_mode("/rcpts", 493u32)?
+        std.sys.Fs.create_dir_mode("/rcpts/notes", 493u32)?
+        std.sys.Fs.create_dir_mode("/rcpts_dir_json", 493u32)?
+        std.sys.Fs.create_dir_mode("/rcpts_dir_json/ignored.json", 493u32)?
+        std.sys.Fs.create_dir_mode("/rcpts_hidden_fail", 493u32)?
+        std.sys.Fs.create_dir_mode("/rcpts_hidden_dir", 493u32)?
+        std.sys.Fs.create_dir_mode("/rcpts_hidden_dir/.ignored.json", 493u32)?
+        std.sys.write_text("/cand.json", std.json.encode(base_cand))?
+        std.sys.write_text("/rcpts/.DS_Store", "ignored")?
+        std.sys.write_text("/rcpts/01_unit.json", std.json.encode(unit_ok))?
+        std.sys.write_text("/rcpts/02_rev.json", "[${std.json.encode(rev_ok)}]")?
+        std.sys.write_text("/rcpts_dir_json/01_unit.json", std.json.encode(unit_ok))?
+        std.sys.write_text("/rcpts_hidden_fail/01_unit.json", std.json.encode(unit_ok))?
+        std.sys.write_text("/rcpts_hidden_fail/02_rev.json", std.json.encode(rev_ok))?
+        std.sys.write_text("/rcpts_hidden_fail/.failed.json", std.json.encode(unit_fail))?
+        std.sys.write_text("/rcpts_hidden_dir/01_unit.json", std.json.encode(unit_ok))?
+        std.sys.write_text("/stale_obj.json", std.json.encode(unit_stale))?
+
+        // Mixed single-object and array .json files in --gate-receipt-dir -> ALLOW
+        let s_dir = parse_startup_state_with_bundle([
+            "--mode", "gate",
+            "--gate-candidate", "/cand.json",
+            "--gate-receipt-dir", "/rcpts",
+        ])
+        assert s_dir.mode == .ReleaseGate
+        assert s_dir.gate_bundle_source == "LOCAL RECEIPT DIR"
+        assert s_dir.gate_load_error.is_none()
+        assert s_dir.gate_report.decision == .Allow
+        assert s_dir.gate_report.exit_code == 0u8
+        assert gate_case_short_label(s_dir.gate_bundle.cases[0].case_id, 0u64) == "Local"
+        let _ = scene.step_outline_with(s_dir, mut shell, text, draw_app)
+        assert_gate_layout_fits(scene, s_dir)
+
+        // Single stale receipt object via --gate-receipts -> HOLD
+        let s_obj = parse_startup_state_with_bundle([
+            "--mode", "gate",
+            "--gate-candidate", "/cand.json",
+            "--gate-receipts", "/stale_obj.json",
+        ])
+        assert s_obj.mode == .ReleaseGate
+        assert s_obj.gate_bundle_source == "LOCAL GATE FILES"
+        assert s_obj.gate_load_error.is_none()
+        assert s_obj.gate_report.decision == .Hold
+        assert s_obj.gate_report.exit_code == 3u8
+        scene.invalidate()
+        let _ = scene.step_outline_with(s_obj, mut shell, text, draw_app)
+        assert_gate_layout_fits(scene, s_obj)
+
+        // Hidden failing .json receipt in --gate-receipt-dir must still be evaluated -> BLOCK
+        let s_hfail = parse_startup_state_with_bundle([
+            "--mode", "gate",
+            "--gate-candidate", "/cand.json",
+            "--gate-receipt-dir", "/rcpts_hidden_fail",
+        ])
+        assert s_hfail.mode == .ReleaseGate
+        assert s_hfail.gate_load_error.is_none()
+        assert s_hfail.gate_report.decision == .Block
+        assert s_hfail.gate_report.exit_code == 1u8
+        scene.invalidate()
+        let _ = scene.step_outline_with(s_hfail, mut shell, text, draw_app)
+        assert_gate_layout_fits(scene, s_hfail)
+
+        // Invalid flag combinations fall back cleanly with error banner
+        let bad_cases: Vec<Vec<str>> = [
+            ["--mode", "gate", "--gate-bundle", "fixtures/factory_demo_bundle.json", "--gate-candidate", "/cand.json", "--gate-receipt-dir", "/rcpts"],
+            ["--mode", "gate", "--gate-candidate", "/cand.json"],
+            ["--mode", "gate", "--gate-candidate", "/cand.json", "--gate-receipts", "/stale_obj.json", "--gate-receipt-dir", "/rcpts"],
+            ["--mode", "gate", "--gate-candidate", "/cand.json", "--gate-receipt-dir", "/does_not_exist"],
+            ["--mode", "gate", "--gate-candidate", "/cand.json", "--gate-receipt-dir", "/rcpts_dir_json"],
+            ["--mode", "gate", "--gate-candidate", "/cand.json", "--gate-receipt-dir", "/rcpts_hidden_dir"],
+            ["--mode", "gate", "--gate-candidate", "/missing.json", "--gate-candidate", "/cand.json", "--gate-receipt-dir", "/rcpts"],
+            ["--mode", "gate", "--gate-bundle", "a.json", "--gate-bundle", "fixtures/factory_demo_bundle.json"],
+        ]
+        for argv in bad_cases {
+            let s_bad = parse_startup_state_with_bundle(argv)
+            assert s_bad.gate_bundle_source == "SIMULATED FALLBACK"
+            assert s_bad.gate_load_error.is_some()
+            scene.invalidate()
+            let _ = scene.step_outline_with(s_bad, mut shell, text, draw_app)
+            assert_gate_layout_fits(scene, s_bad)
+        }
+    }
+}
+
+test "Release Gate renders structured CheckObservation cards inside 1280x820 without raw producer canaries" {
+    let summary_canary = "CANARY_RAW_SUMMARY_OVERRIDE_ALLOW"
+    let origin_canary = "CANARY_RAW_ORIGIN"
+    let artifact_canary = "CANARY_RAW_ARTIFACT"
+    let status_canary = "CANARY_UNLISTED_STATUS"
+
+    let cand = chaos.gate.CandidateSpec {
+        schema_version: 1u64,
+        project_id: "canary-proj",
+        candidate_revision: "rev2",
+        working_tree_clean: true,
+        source_origin: "test-source",
+        required_checks: [
+            chaos.gate.RequiredCheck { check_id: "unit-tests", kind: "test", allowed_producers: ["test-runner"] },
+        ],
+    }
+    let rcpt = chaos.gate.EvidenceReceipt {
+        schema_version: 1u64, receipt_id: "r1", check_id: "unit-tests", kind: "test", status: status_canary.clone(),
+        project_id: "canary-proj", revision: "rev2", working_tree_clean: true,
+        producer: "test-runner", source_origin: "test-source", origin: origin_canary.clone(),
+        recorded_at_utc: "2026-12-27T00:00:00Z", summary: summary_canary.clone(), artifact_ref: artifact_canary.clone(),
+    }
+
+    let rep = chaos.gate.evaluate_gate_clean(cand, [rcpt])
+    let json = chaos.gate.serialize_gate_report_json(rep)
+    for canary in [summary_canary, origin_canary, artifact_canary, status_canary] {
+        assert !json.contains(canary)
+    }
+    assert rep.check_observations[0].observed_status == "unlisted"
+    assert rep.check_observations[0].primary_reason == .InterruptedOrUnknownStatus
+    assert rep.check_observations[0].matched_receipts == 1u64
+    assert rep.check_observations[0].eligible_receipts == 0u64
+    assert rep.check_observations[0].rejected_receipts == 1u64
+    assert rep.check_observations[0].evidence_note == "Unknown or interrupted evidence (1 receipt(s), 0 eligible)."
+
+    let s = default_app_state()
+    s.mode = .ReleaseGate
+    s.gate_report = rep
+    let scene = ui.Scene.open<Msg>(512u64, 1280.0, 820.0)
+    defer scene.close()
+    let shell = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let _ = scene.step_outline_with(s, mut shell, text, draw_app)
+    assert_gate_layout_fits(scene, s)
+    let checks_box = ui.key("root").child("workspace").child("gate_main_col").child("gate_matrix_panel").child("mtx_checks_box")
+    let card_id = checks_box.child("chk_obs_card").index(0u64)
+    assert_rect_inside(scene, card_id, checks_box)
+    assert_rect_inside(scene, card_id.child("line2"), card_id)
+}

@@ -1,0 +1,701 @@
+namespace chaos.app
+
+@derive(Copy, Eq, Show)
+pub enum AppMode {
+    ChaosReplay,
+    ReleaseGate,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    SelectScenario { id: chaos.sim.ScenarioId },
+    BumpSeed { delta: i64 },
+    ResetSeedDefault,
+    TogglePlay,
+    TickPlay { gen: u64 },
+    StepForward,
+    StepBack,
+    Reset,
+    JumpFault,
+    JumpEnd,
+    SelectEvent { seq: u64 },
+    VerifyReplay,
+    ToggleReducedMotion,
+    SwitchMode { mode: AppMode },
+    ToggleMode,
+    SelectGateCase { index: u64 },
+    GatePrevCase,
+    GateNextCase,
+    ReevaluateGate,
+    Quit,
+}
+
+pub struct AppState {
+    pub mode: AppMode,
+    pub scenario: chaos.sim.ScenarioId,
+    pub seed: u64,
+    pub trace: chaos.sim.SimulationTrace,
+    pub step: u64,
+    pub selected_seq: u64,
+    pub playing: bool,
+    pub play_gen: u64,
+    pub reduced_motion: bool,
+    pub replay_verified: Option<bool>,
+    pub replay_note: str,
+    pub gate_bundle: chaos.gate.DemoBundle,
+    pub gate_bundle_source: str,
+    pub gate_load_error: Option<str>,
+    pub gate_case_idx: u64,
+    pub gate_report: chaos.gate.GateReport,
+    pub gate_repeat_verified: Option<bool>,
+}
+
+pub fn evaluate_bundle_case(bundle: chaos.gate.DemoBundle, idx: u64) -> chaos.gate.GateReport {
+    if bundle.cases.is_empty() {
+        let empty_cand = chaos.gate.CandidateSpec {
+            schema_version: chaos.gate.contract_version(),
+            project_id: "",
+            candidate_revision: "",
+            working_tree_clean: true,
+            source_origin: "empty-bundle",
+            required_checks: [],
+        }
+        return chaos.gate.evaluate_gate(empty_cand, [])
+    }
+    let clamped = std.num.min(idx, bundle.cases.len() - 1)
+    let entry = bundle.cases[clamped]
+    chaos.gate.evaluate_gate(entry.candidate, entry.receipts)
+}
+
+pub fn set_gate_case_clamped(mut s: AppState, target: u64) {
+    if s.gate_bundle.cases.is_empty() {
+        s.gate_case_idx = 0u64
+        s.gate_report = evaluate_bundle_case(s.gate_bundle, 0u64)
+        s.gate_repeat_verified = .None
+        return
+    }
+    let idx = std.num.min(target, s.gate_bundle.cases.len() - 1)
+    s.gate_case_idx = idx
+    s.gate_report = evaluate_bundle_case(s.gate_bundle, idx)
+    s.gate_repeat_verified = .None
+}
+
+pub fn new_app_state(scenario: chaos.sim.ScenarioId, seed: u64) -> AppState {
+    let trace = chaos.sim.run_simulation(scenario, seed)
+    let first_seq = if trace.events.is_empty() { 0u64 } else { trace.events[0].seq }
+    let bundle = chaos.gate.builtin_demo_bundle()
+    let report = evaluate_bundle_case(bundle, 0u64)
+    AppState {
+        mode: .ChaosReplay,
+        scenario,
+        seed,
+        trace: move trace,
+        step: 0u64,
+        selected_seq: first_seq,
+        playing: false,
+        play_gen: 0u64,
+        reduced_motion: false,
+        replay_verified: .None,
+        replay_note: "Press [D] or Verify Replay to check determinism",
+        gate_bundle: move bundle,
+        gate_bundle_source: "SIMULATED FALLBACK",
+        gate_load_error: .None,
+        gate_case_idx: 0u64,
+        gate_report: move report,
+        gate_repeat_verified: .None,
+    }
+}
+
+pub fn default_app_state() -> AppState {
+    new_app_state(.QuotaExhaustion, 42u64)
+}
+
+pub fn last_step_index(s: AppState) -> u64 {
+    if s.trace.events.is_empty() { 0u64 } else { s.trace.events.len() - 1 }
+}
+
+pub fn set_step_clamped(mut s: AppState, target: u64) {
+    if s.trace.events.is_empty() {
+        s.step = 0u64
+        s.selected_seq = 0u64
+        return
+    }
+    let last = s.trace.events.len() - 1
+    let idx = std.num.min(target, last)
+    s.step = idx
+    s.selected_seq = s.trace.events[idx].seq
+}
+
+pub fn jump_to_fault_step(mut s: AppState) {
+    if s.trace.events.is_empty() {
+        s.step = 0u64
+        s.selected_seq = 0u64
+        return
+    }
+    let fault_idx = chaos.sim.first_fault_step(s.trace)
+    if fault_idx < s.trace.events.len() {
+        set_step_clamped(mut s, fault_idx)
+    } else {
+        set_step_clamped(mut s, s.trace.events.len() - 1)
+    }
+}
+
+priv fn parse_decimal_u64(raw: str) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn apply_step_spec(mut s: AppState, spec: str) {
+    if spec == "fault" {
+        jump_to_fault_step(mut s)
+    } else if spec == "end" {
+        set_step_clamped(mut s, last_step_index(s))
+    } else if parse_decimal_u64(spec) is .Some(idx) {
+        set_step_clamped(mut s, idx)
+    }
+}
+
+priv fn resolve_gate_case_spec(bundle: chaos.gate.DemoBundle, spec: str) -> Option<u64> {
+    for idx in 0..bundle.cases.len() {
+        if bundle.cases[idx].case_id == spec {
+            return .Some(idx)
+        }
+    }
+    if parse_decimal_u64(spec) is .Some(idx) {
+        return .Some(idx)
+    }
+    .None
+}
+
+priv struct StartupFlags {
+    mode: AppMode,
+    scenario: chaos.sim.ScenarioId,
+    seed_opt: Option<u64>,
+    step_spec: Option<str>,
+    reduced_motion: bool,
+    gate_bundle_path: Option<str>,
+    gate_bundle_missing_val: bool,
+    gate_candidate_path: Option<str>,
+    gate_candidate_missing_val: bool,
+    gate_receipts_path: Option<str>,
+    gate_receipts_missing_val: bool,
+    gate_receipt_dir_path: Option<str>,
+    gate_receipt_dir_missing_val: bool,
+    gate_duplicate_flag: Option<str>,
+    gate_case_spec: Option<str>,
+}
+
+priv fn collect_startup_flags(args: Vec<str>) -> StartupFlags {
+    let flags = StartupFlags {
+        mode: .ChaosReplay,
+        scenario: .QuotaExhaustion,
+        seed_opt: .None,
+        step_spec: .None,
+        reduced_motion: false,
+        gate_bundle_path: .None,
+        gate_bundle_missing_val: false,
+        gate_candidate_path: .None,
+        gate_candidate_missing_val: false,
+        gate_receipts_path: .None,
+        gate_receipts_missing_val: false,
+        gate_receipt_dir_path: .None,
+        gate_receipt_dir_missing_val: false,
+        gate_duplicate_flag: .None,
+        gate_case_spec: .None,
+    }
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--headless-render" || arg == "--frames" {
+            if i + 1 < args.len() {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if arg == "--reduced-motion" {
+            flags.reduced_motion = true
+            i += 1
+        } else if arg == "--mode" {
+            if i + 1 < args.len() {
+                let m = args[i + 1]
+                if m == "gate" {
+                    flags.mode = .ReleaseGate
+                } else if m == "sim" {
+                    flags.mode = .ChaosReplay
+                }
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if arg == "--gate-bundle" {
+            if flags.gate_bundle_path.is_some() || flags.gate_bundle_missing_val {
+                flags.gate_duplicate_flag = .Some("Duplicate --gate-bundle flag")
+            }
+            if i + 1 < args.len() && !args[i + 1].is_empty() && !args[i + 1].starts_with("--") {
+                flags.gate_bundle_path = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                flags.gate_bundle_missing_val = true
+                i += 1
+            }
+        } else if arg == "--gate-candidate" {
+            if flags.gate_candidate_path.is_some() || flags.gate_candidate_missing_val {
+                flags.gate_duplicate_flag = .Some("Duplicate --gate-candidate flag")
+            }
+            if i + 1 < args.len() && !args[i + 1].is_empty() && !args[i + 1].starts_with("--") {
+                flags.gate_candidate_path = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                flags.gate_candidate_missing_val = true
+                i += 1
+            }
+        } else if arg == "--gate-receipts" {
+            if flags.gate_receipts_path.is_some() || flags.gate_receipts_missing_val {
+                flags.gate_duplicate_flag = .Some("Duplicate --gate-receipts flag")
+            }
+            if i + 1 < args.len() && !args[i + 1].is_empty() && !args[i + 1].starts_with("--") {
+                flags.gate_receipts_path = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                flags.gate_receipts_missing_val = true
+                i += 1
+            }
+        } else if arg == "--gate-receipt-dir" {
+            if flags.gate_receipt_dir_path.is_some() || flags.gate_receipt_dir_missing_val {
+                flags.gate_duplicate_flag = .Some("Duplicate --gate-receipt-dir flag")
+            }
+            if i + 1 < args.len() && !args[i + 1].is_empty() && !args[i + 1].starts_with("--") {
+                flags.gate_receipt_dir_path = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                flags.gate_receipt_dir_missing_val = true
+                i += 1
+            }
+        } else if arg == "--case" {
+            if i + 1 < args.len() {
+                flags.gate_case_spec = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if arg == "--scenario" {
+            if i + 1 < args.len() {
+                if chaos.sim.parse_slug(args[i + 1]) is .Some(parsed) {
+                    flags.scenario = parsed
+                }
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if arg == "--seed" {
+            if i + 1 < args.len() {
+                if parse_decimal_u64(args[i + 1]) is .Some(parsed_seed) {
+                    flags.seed_opt = .Some(parsed_seed)
+                }
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if arg == "--step" {
+            if i + 1 < args.len() {
+                flags.step_spec = .Some(args[i + 1].clone())
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    move flags
+}
+
+priv fn build_base_startup_state(flags: StartupFlags) -> AppState {
+    let resolved_seed = match flags.seed_opt {
+        .Some(v) => v,
+        .None => flags.scenario.default_seed(),
+    }
+    let state = new_app_state(flags.scenario, resolved_seed)
+    state.mode = flags.mode
+    state.reduced_motion = flags.reduced_motion
+    if flags.step_spec is .Some(spec) {
+        apply_step_spec(mut state, spec)
+    }
+    move state
+}
+
+pub fn parse_startup_state(args: Vec<str>) -> AppState {
+    if args.is_empty() {
+        return default_app_state()
+    }
+    let flags = collect_startup_flags(args)
+    let case_spec = flags.gate_case_spec.clone()
+    let state = build_base_startup_state(flags)
+    if case_spec is .Some(spec) {
+        if resolve_gate_case_spec(state.gate_bundle, spec) is .Some(idx) {
+            set_gate_case_clamped(mut state, idx)
+        }
+    }
+    move state
+}
+
+priv fn apply_gate_fallback(mut state: AppState, err_msg: str) {
+    state.gate_bundle = chaos.gate.builtin_demo_bundle()
+    state.gate_bundle_source = "SIMULATED FALLBACK"
+    state.gate_load_error = .Some(err_msg.clone())
+}
+
+priv fn read_fs_text(path: str, label: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("Could not read $label '$path'"),
+        std.Malformed { .. } => .Err("Invalid UTF-8 in $label '$path'"),
+    }
+}
+
+priv fn load_local_receipt_dir(dir: str) -> Result<Vec<chaos.gate.ParsedReceipt>, str> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("Could not list receipt dir '$dir'"),
+    }
+    let sep = if dir.ends_with("/") { "" } else { "/" }
+    let names: Vec<str> = []
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        match entry.kind {
+            .File => names.push(entry.name.clone()),
+            .Dir | .Symlink | .Other => {
+                return .Err("Refusing non-regular receipt '$dir$sep${entry.name}'")
+            },
+        }
+    }
+    names.sort()
+
+    let receipts: Vec<chaos.gate.ParsedReceipt> = []
+    for name in names {
+        let path = "$dir$sep$name"
+        let raw = match read_fs_text(path, "receipt") {
+            .Ok(text) => move text,
+            .Err(msg) => return .Err(move msg),
+        }
+        match chaos.gate.parse_receipt_file_json(raw, receipts.len()) {
+            .Ok(parsed) => {
+                for r in parsed { receipts.push(r.clone()) }
+            },
+            .Err(err) => {
+                return .Err("Receipt '$name' @${err.offset}: ${err.message}")
+            },
+        }
+    }
+    .Ok(move receipts)
+}
+
+pub fn parse_startup_state_with_bundle(args: Vec<str>) -> AppState needs { std.sys.Fs } {
+    let state = parse_startup_state(args)
+    if args.is_empty() {
+        return move state
+    }
+    let flags = collect_startup_flags(args)
+    let bundle_path_opt = flags.gate_bundle_path.clone()
+    let missing_bundle_val = flags.gate_bundle_missing_val
+    let cand_path_opt = flags.gate_candidate_path.clone()
+    let missing_cand_val = flags.gate_candidate_missing_val
+    let rcpts_path_opt = flags.gate_receipts_path.clone()
+    let missing_rcpts_val = flags.gate_receipts_missing_val
+    let dir_path_opt = flags.gate_receipt_dir_path.clone()
+    let missing_dir_val = flags.gate_receipt_dir_missing_val
+    let case_spec = flags.gate_case_spec.clone()
+
+    let has_bundle = missing_bundle_val || bundle_path_opt.is_some()
+    let has_local_gate = missing_cand_val || cand_path_opt.is_some() ||
+                         missing_rcpts_val || rcpts_path_opt.is_some() ||
+                         missing_dir_val || dir_path_opt.is_some()
+
+    if flags.gate_duplicate_flag.is_none() && !has_bundle && !has_local_gate {
+        return move state
+    }
+
+    if flags.gate_duplicate_flag is .Some(dup_msg) {
+        apply_gate_fallback(mut state, dup_msg)
+    } else if has_bundle && has_local_gate {
+        apply_gate_fallback(mut state, "Cannot combine --gate-bundle with local gate flags")
+    } else if has_local_gate {
+        if missing_cand_val || cand_path_opt.is_none() {
+            apply_gate_fallback(mut state, "--gate-candidate requires a file path")
+        } else if missing_rcpts_val {
+            apply_gate_fallback(mut state, "--gate-receipts requires a file path")
+        } else if missing_dir_val {
+            apply_gate_fallback(mut state, "--gate-receipt-dir requires a directory path")
+        } else if rcpts_path_opt.is_some() && dir_path_opt.is_some() {
+            apply_gate_fallback(mut state, "Cannot combine --gate-receipts and --gate-receipt-dir")
+        } else if rcpts_path_opt.is_none() && dir_path_opt.is_none() {
+            apply_gate_fallback(mut state, "Specify --gate-receipts or --gate-receipt-dir")
+        } else if cand_path_opt is .Some(cand_path) {
+            let cand_res: Result<chaos.gate.CandidateSpec, str> = match read_fs_text(cand_path, "candidate") {
+                .Err(msg) => .Err(move msg),
+                .Ok(raw_cand) => match chaos.gate.parse_candidate_json(raw_cand) {
+                    .Err(err) => .Err("Candidate @${err.offset}: ${err.message}"),
+                    .Ok(cand) => .Ok(move cand),
+                },
+            }
+            match cand_res {
+                .Err(msg) => apply_gate_fallback(mut state, msg),
+                .Ok(candidate) => {
+                    let is_dir = dir_path_opt.is_some()
+                    let rcpts_res: Result<Vec<chaos.gate.ParsedReceipt>, str> = if dir_path_opt is .Some(dir_path) {
+                        load_local_receipt_dir(dir_path)
+                    } else if rcpts_path_opt is .Some(rcpts_path) {
+                        match read_fs_text(rcpts_path, "receipts") {
+                            .Err(msg) => .Err(move msg),
+                            .Ok(raw_rcpts) => match chaos.gate.parse_receipt_file_json(raw_rcpts, 0u64) {
+                                .Err(err) => .Err("Receipts @${err.offset}: ${err.message}"),
+                                .Ok(list) => .Ok(move list),
+                            },
+                        }
+                    } else {
+                        .Err("Missing receipts input")
+                    }
+                    match rcpts_res {
+                        .Err(msg) => apply_gate_fallback(mut state, msg),
+                        .Ok(receipts) => {
+                            let origin_lbl = if is_dir { "LOCAL RECEIPT DIR" } else { "LOCAL GATE FILES" }
+                            let preview = chaos.gate.evaluate_gate(candidate, receipts)
+                            let case_title = "Local Gate: ${candidate.project_id}"
+                            state.gate_bundle = chaos.gate.DemoBundle {
+                                schema_version: chaos.gate.contract_version(),
+                                bundle_title: case_title.clone(),
+                                source_origin: origin_lbl.clone(),
+                                disclaimer: "Local evidence-format and revision-binding check only. Not cryptographic attestation or production enforcement.",
+                                cases: [
+                                    chaos.gate.DemoCase {
+                                        case_id: "local_candidate",
+                                        title: move case_title,
+                                        description: "Evaluated from local candidate and receipt inputs (local format/policy check only).",
+                                        origin_label: origin_lbl.clone(),
+                                        expected_decision: preview.decision,
+                                        expected_exit_code: preview.exit_code,
+                                        candidate: move candidate,
+                                        receipts: move receipts,
+                                    },
+                                ],
+                            }
+                            state.gate_bundle_source = origin_lbl
+                            state.gate_load_error = .None
+                        },
+                    }
+                },
+            }
+        }
+    } else if missing_bundle_val {
+        apply_gate_fallback(mut state, "--gate-bundle missing file path")
+    } else if bundle_path_opt is .Some(path) {
+        match read_fs_text(path, "bundle") {
+            .Err(err_msg) => apply_gate_fallback(mut state, err_msg),
+            .Ok(raw_json) => {
+                match chaos.gate.parse_demo_bundle_json(raw_json) {
+                    .Err(parse_err) => {
+                        apply_gate_fallback(mut state, "Parse error @${parse_err.offset}: ${parse_err.message}")
+                    },
+                    .Ok(parsed_bundle) => {
+                        if parsed_bundle.cases.is_empty() {
+                            apply_gate_fallback(mut state, "Bundle '$path' contains zero cases")
+                        } else {
+                            state.gate_bundle = move parsed_bundle
+                            state.gate_bundle_source = "IMPORTED BUNDLE"
+                            state.gate_load_error = .None
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    let target_case = match case_spec {
+        .Some(spec) => match resolve_gate_case_spec(state.gate_bundle, spec) {
+            .Some(idx) => idx,
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+    set_gate_case_clamped(mut state, target_case)
+    move state
+}
+
+priv fn next_play_gen(gen: u64) -> u64 {
+    if gen == std.u64.MAX { 0u64 } else { gen + 1u64 }
+}
+
+priv fn stop_playback(mut s: AppState) {
+    s.playing = false
+    s.play_gen = next_play_gen(s.play_gen)
+}
+
+pub fn update_state(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .SelectScenario { id } => {
+            s.scenario = id
+            s.seed = id.default_seed()
+            s.trace = chaos.sim.run_simulation(s.scenario, s.seed)
+            stop_playback(mut s)
+            s.replay_verified = .None
+            s.replay_note = "Press [D] or Verify Replay to check determinism"
+            set_step_clamped(mut s, 0u64)
+        },
+        .BumpSeed { delta } => {
+            let next_seed = if delta >= 0 {
+                let mag = delta.to_u64()
+                if std.u64.MAX - s.seed < mag { std.u64.MAX } else { s.seed + mag }
+            } else {
+                let mag = (-delta).to_u64()
+                if s.seed > mag { s.seed - mag } else { 0u64 }
+            }
+            s.seed = next_seed
+            s.trace = chaos.sim.run_simulation(s.scenario, s.seed)
+            stop_playback(mut s)
+            s.replay_verified = .None
+            s.replay_note = "Seed updated · press [D] to verify replay"
+            set_step_clamped(mut s, s.step)
+        },
+        .ResetSeedDefault => {
+            s.seed = s.scenario.default_seed()
+            s.trace = chaos.sim.run_simulation(s.scenario, s.seed)
+            stop_playback(mut s)
+            s.replay_verified = .None
+            s.replay_note = "Default seed restored · press [D] to verify"
+            set_step_clamped(mut s, 0u64)
+        },
+        .TogglePlay => {
+            if s.playing {
+                stop_playback(mut s)
+            } else if s.trace.events.len() > 1 {
+                let last = last_step_index(s)
+                if s.step >= last {
+                    set_step_clamped(mut s, 0u64)
+                }
+                if s.step < last_step_index(s) {
+                    s.play_gen = next_play_gen(s.play_gen)
+                    s.playing = true
+                    cmds.after(std.time.millis(550), Msg.TickPlay { gen: s.play_gen })
+                }
+            }
+        },
+        .TickPlay { gen } => {
+            if s.playing && gen == s.play_gen {
+                let last = last_step_index(s)
+                if s.step < last {
+                    set_step_clamped(mut s, s.step + 1)
+                    if s.step < last {
+                        cmds.after(std.time.millis(550), Msg.TickPlay { gen: s.play_gen })
+                    } else {
+                        stop_playback(mut s)
+                    }
+                } else {
+                    stop_playback(mut s)
+                }
+            }
+        },
+        .StepForward => {
+            stop_playback(mut s)
+            let last = last_step_index(s)
+            if s.step < last {
+                set_step_clamped(mut s, s.step + 1)
+            }
+        },
+        .StepBack => {
+            stop_playback(mut s)
+            if s.step > 0 {
+                set_step_clamped(mut s, s.step - 1)
+            }
+        },
+        .Reset => {
+            stop_playback(mut s)
+            set_step_clamped(mut s, 0u64)
+        },
+        .JumpFault => {
+            stop_playback(mut s)
+            jump_to_fault_step(mut s)
+        },
+        .JumpEnd => {
+            stop_playback(mut s)
+            set_step_clamped(mut s, last_step_index(s))
+        },
+        .SelectEvent { seq } => {
+            stop_playback(mut s)
+            let found = for idx in 0..s.trace.events.len() {
+                if s.trace.events[idx].seq == seq {
+                    set_step_clamped(mut s, idx)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                set_step_clamped(mut s, seq)
+            }
+        },
+        .VerifyReplay => {
+            let matched = chaos.sim.verify_replay_determinism(s.scenario, s.seed)
+            s.replay_verified = .Some(matched)
+            s.replay_note = if matched {
+                "Verified identical JSON & #${s.trace.summary.trace_hash_hex}"
+            } else {
+                "Replay mismatch detected"
+            }
+        },
+        .ToggleReducedMotion => {
+            s.reduced_motion = !s.reduced_motion
+        },
+        .SwitchMode { mode } => {
+            if mode == .ReleaseGate {
+                stop_playback(mut s)
+            }
+            s.mode = mode
+        },
+        .ToggleMode => {
+            let next_mode = match s.mode {
+                .ChaosReplay => AppMode.ReleaseGate,
+                .ReleaseGate => AppMode.ChaosReplay,
+            }
+            if next_mode == .ReleaseGate {
+                stop_playback(mut s)
+            }
+            s.mode = next_mode
+        },
+        .SelectGateCase { index } => {
+            set_gate_case_clamped(mut s, index)
+        },
+        .GatePrevCase => {
+            if s.gate_case_idx > 0u64 {
+                set_gate_case_clamped(mut s, s.gate_case_idx - 1u64)
+            }
+        },
+        .GateNextCase => {
+            if !s.gate_bundle.cases.is_empty() && s.gate_case_idx + 1u64 < s.gate_bundle.cases.len() {
+                set_gate_case_clamped(mut s, s.gate_case_idx + 1u64)
+            }
+        },
+        .ReevaluateGate => {
+            let prev_hash = s.gate_report.report_hash_hex.clone()
+            let fresh = evaluate_bundle_case(s.gate_bundle, s.gate_case_idx)
+            let matched = fresh.report_hash_hex == prev_hash
+            s.gate_report = move fresh
+            s.gate_repeat_verified = .Some(matched)
+        },
+        .Quit => {
+            stop_playback(mut s)
+            cmds.quit()
+        },
+    }
+    move cmds
+}

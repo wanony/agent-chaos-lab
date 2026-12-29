@@ -1,0 +1,279 @@
+namespace chaos.sim
+
+pub fn ScenarioId.slug(id: ScenarioId) -> str {
+    match id {
+        .NormalPass => "normal_pass",
+        .QuotaExhaustion => "quota_exhaustion",
+        .DelayedService => "delayed_service",
+        .WorkerCrash => "worker_crash",
+        .DuplicateCompletion => "duplicate_completion",
+        .ConflictingWrites => "conflicting_writes",
+        .BudgetExhaustion => "budget_exhaustion",
+    }
+}
+
+pub fn ScenarioId.title(id: ScenarioId) -> str {
+    match id {
+        .NormalPass => "Normal Pass",
+        .QuotaExhaustion => "Quota Exhaustion",
+        .DelayedService => "Delayed Service",
+        .WorkerCrash => "Worker Crash",
+        .DuplicateCompletion => "Duplicate Completion",
+        .ConflictingWrites => "Conflicting Writes",
+        .BudgetExhaustion => "Budget Exhaustion",
+    }
+}
+
+pub fn ScenarioId.description(id: ScenarioId) -> str {
+    match id {
+        .NormalPass => "Two synthetic tasks complete and pass Reviewer Gate verification.",
+        .QuotaExhaustion => "Worker Alpha hits a simulated quota limit. Worker Beta takes over after backoff and the remaining task completes.",
+        .DelayedService => "A simulated timeout triggers a retry. The late response is rejected after the revision advances.",
+        .WorkerCrash => "Worker Alpha crashes while holding the synthetic write lease. The orchestrator reclaims it and Worker Beta replays the task.",
+        .DuplicateCompletion => "A duplicate completion callback is suppressed after Reviewer Gate accepts the first commit.",
+        .ConflictingWrites => "Worker Beta is denied an overlapping write and a stale commit. It retries on a fresh revision after Worker Alpha releases the lease.",
+        .BudgetExhaustion => "Persistent simulated timeouts use up the attempt budget. The orchestrator halts with no committed work.",
+    }
+}
+
+pub fn ScenarioId.default_seed(id: ScenarioId) -> u64 {
+    match id {
+        .NormalPass => 42,
+        .QuotaExhaustion => 42,
+        .DelayedService => 108,
+        .WorkerCrash => 77,
+        .DuplicateCompletion => 204,
+        .ConflictingWrites => 311,
+        .BudgetExhaustion => 509,
+    }
+}
+
+pub fn ScenarioId.expected_outcome(id: ScenarioId) -> ScenarioOutcome {
+    match id {
+        .NormalPass => .Passed,
+        .QuotaExhaustion => .Recovered,
+        .DelayedService => .Recovered,
+        .WorkerCrash => .Recovered,
+        .DuplicateCompletion => .Recovered,
+        .ConflictingWrites => .Recovered,
+        .BudgetExhaustion => .HaltedUnrecoverable,
+    }
+}
+
+pub fn ScenarioId.key_fault(id: ScenarioId) -> ReasonCode {
+    match id {
+        .NormalPass => .Ok,
+        .QuotaExhaustion => .QuotaExhausted,
+        .DelayedService => .ServiceTimeout,
+        .WorkerCrash => .WorkerCrashed,
+        .DuplicateCompletion => .DuplicateCommit,
+        .ConflictingWrites => .OverlappingActiveWriter,
+        .BudgetExhaustion => .BudgetExhausted,
+    }
+}
+
+pub fn ScenarioId.key_invariant(id: ScenarioId) -> InvariantId {
+    match id {
+        .NormalPass => .FailedNeverVerified,
+        .QuotaExhaustion => .BoundedRetriesAndBudget,
+        .DelayedService => .RejectStaleRevision,
+        .WorkerCrash => .SingleActiveWriter,
+        .DuplicateCompletion => .AtMostOneCommitPerTask,
+        .ConflictingWrites => .SingleActiveWriter,
+        .BudgetExhaustion => .TerminateOnUnrecoverable,
+    }
+}
+
+pub fn all_scenarios() -> Vec<ScenarioId> {
+    [
+        ScenarioId.NormalPass,
+        ScenarioId.QuotaExhaustion,
+        ScenarioId.DelayedService,
+        ScenarioId.WorkerCrash,
+        ScenarioId.DuplicateCompletion,
+        ScenarioId.ConflictingWrites,
+        ScenarioId.BudgetExhaustion,
+    ]
+}
+
+pub fn parse_slug(slug: str) -> Option<ScenarioId> {
+    for id in all_scenarios() {
+        if id.slug() == slug { return .Some(id) }
+    }
+    .None
+}
+
+priv struct ScenarioPlan {
+    tasks: Vec<Attempt>,
+    budget: u64,
+    max_retries: u64,
+    contested_write: bool,
+}
+
+priv fn scenario_plan(id: ScenarioId) -> ScenarioPlan {
+    let contested_write = id == .ConflictingWrites
+    let tasks: Vec<Attempt> = [
+        Attempt {
+            worker: .WorkerAlpha, task_id: "T-1", scope: "sim/core",
+            revision: if contested_write { 1 } else { 0 }, number: 1,
+        },
+    ]
+    match id {
+        .NormalPass | .QuotaExhaustion =>
+            tasks.push(Attempt { worker: .WorkerAlpha, task_id: "T-2", scope: "sim/docs", revision: 0, number: 1 }),
+        .ConflictingWrites =>
+            tasks.push(Attempt { worker: .WorkerBeta, task_id: "T-2", scope: "sim/core/engine", revision: 0, number: 1 }),
+        _ => (),
+    }
+    ScenarioPlan {
+        tasks: move tasks, budget: if id == .BudgetExhaustion { 2 } else { 4 },
+        max_retries: 1, contested_write,
+    }
+}
+
+priv fn is_fault(kind: EventKind) -> bool {
+    kind == .FaultQuotaExhausted || kind == .FaultServiceTimeout || kind == .FaultWorkerCrash ||
+        kind == .ConflictingWriteAttempt || kind == .DuplicateCallbackReceived || kind == .VerificationFailed
+}
+
+/// Returns events.len() when the trace has no injected fault.
+pub fn first_fault_step(trace: SimulationTrace) -> u64 {
+    for index in 0..trace.events.len() {
+        if is_fault(trace.events[index].kind) { return index }
+    }
+    trace.events.len()
+}
+
+priv fn actor_index(actor: ActorId) -> u64 {
+    match actor {
+        .Orchestrator => 0,
+        .WorkerAlpha => 1,
+        .WorkerBeta => 2,
+        .ReviewerGate => 3,
+    }
+}
+
+/// Visual state policy:
+/// - Node statuses show each actor's current live state (except terminal `Committed`/`Halted`).
+/// - When a new `VerificationStarted` begins, both directions touching `ReviewerGate` reset to
+///   `Idle` before activating `worker -> ReviewerGate`, so stale prior-task review edges never
+///   overlap with live verification.
+/// - Once `halted` is true, subsequent non-finish events only advance `tick_ms`/`budget_remaining`
+///   without overwriting halted node or edge state.
+priv fn apply_snapshot_event(mut step: StepSnapshot, e: TraceEvent) {
+    step.tick_ms = e.tick_ms
+    step.budget_remaining = e.budget_remaining
+    let actor = actor_index(e.actor)
+    let target = actor_index(e.target)
+    let accepted = e.decision == .Accepted
+    if step.halted {
+        if e.kind == .ScenarioFinished { step.finished = true }
+        return
+    }
+    if is_fault(e.kind) {
+        step.faults_injected += 1
+        if e.kind == .VerificationFailed {
+            step.nodes[actor].status = .Idle
+            step.nodes[target].status = .Faulted
+            step.edges[target * 4 + actor].status = .Idle
+            step.edges[actor * 4 + target].status = .Faulted
+        } else if e.kind == .FaultWorkerCrash {
+            step.nodes[actor].status = .Crashed
+            step.edges[actor * 4 + target].status = .Faulted
+            step.edges[target * 4 + actor].status = .Faulted
+        } else if e.kind != .DuplicateCallbackReceived {
+            step.nodes[actor].status = .Faulted
+            step.edges[actor * 4 + target].status = .Faulted
+            if e.kind == .FaultQuotaExhausted || e.kind == .FaultServiceTimeout {
+                step.edges[target * 4 + actor].status = .Faulted
+            }
+        } else {
+            step.edges[actor * 4 + target].status = .Faulted
+        }
+    }
+    match e.kind {
+        .ScenarioStart => step.nodes[actor].status = .Working,
+        .TaskDispatched if accepted => {
+            step.total_attempts += 1
+            step.nodes[target].status = .Working
+            step.edges[actor * 4 + target].status = .Active
+            step.edges[target * 4 + actor].status = .Idle
+        },
+        .ScopeLockAcquired if accepted => step.active_locks.push(ScopeLockSnapshot {
+            owner: e.actor, scope: e.scope.clone(), task_id: e.task_id.clone(),
+            revision: e.revision, attempt: e.attempt,
+        }),
+        .ScopeLockReleased if accepted => {
+            step.active_locks = step.active_locks.filter { lock =>
+                lock.owner != e.target || lock.scope != e.scope || lock.task_id != e.task_id ||
+                    lock.revision != e.revision || lock.attempt != e.attempt
+            }
+        },
+        .VerificationStarted if e.decision != .Rejected => {
+            let reviewer = actor_index(.ReviewerGate)
+            for i in 0..4 {
+                step.edges[i * 4 + reviewer].status = .Idle
+                step.edges[reviewer * 4 + i].status = .Idle
+            }
+            step.nodes[actor].status = .Verifying
+            step.nodes[target].status = .Verifying
+            step.edges[actor * 4 + target].status = .Active
+            step.edges[target * 4 + actor].status = .Idle
+        },
+        .VerificationPassed if accepted => {
+            step.nodes[actor].status = .Idle
+            step.nodes[target].status = .Working
+            step.edges[target * 4 + actor].status = .Verified
+            step.edges[actor * 4 + target].status = .Verified
+        },
+        .CommitAccepted if accepted => {
+            step.tasks_completed += 1
+            step.nodes[target].status = .Committed
+            step.edges[actor * 4 + target].status = .Verified
+        },
+        .RetryScheduled if accepted => step.retries_scheduled += 1,
+        .DuplicateSuppressed if e.decision == .Rejected => step.duplicates_suppressed += 1,
+        .ConflictingWriteAttempt | .StaleRevisionRejected if e.decision == .Rejected => {
+            step.stale_or_conflict_rejected += 1
+            step.edges[actor * 4 + target].status = .Faulted
+        },
+        .BudgetExhaustedHalt if accepted => {
+            step.tasks_failed += 1
+            step.halted = true
+            step.nodes[actor].status = .Halted
+        },
+        .ScenarioFinished => {
+            step.finished = true
+            if !step.halted { step.nodes[actor].status = .Idle }
+        },
+        _ => (),
+    }
+}
+
+/// Folds the prefix ending at step_idx, inclusive. Out-of-range indices clamp to the final event.
+pub fn snapshot_at(trace: SimulationTrace, step_idx: u64) -> StepSnapshot {
+    snapshot_events(trace.events, trace.budget_limit, step_idx)
+}
+
+priv fn snapshot_events(events: Vec<TraceEvent>, budget: u64, step_idx: u64) -> StepSnapshot {
+    let actors: Vec<ActorId> = [.Orchestrator, .WorkerAlpha, .WorkerBeta, .ReviewerGate]
+    let nodes: Vec<NodeSnapshot> = []
+    let edges: Vec<EdgeSnapshot> = []
+    for actor in actors {
+        nodes.push(NodeSnapshot { actor, status: .Idle })
+        for target in actors {
+            edges.push(EdgeSnapshot { from_actor: actor, to_actor: target, status: .Idle })
+        }
+    }
+    let last = if events.is_empty() { 0 } else { std.num.min(step_idx, events.len() - 1) }
+    let step = StepSnapshot {
+        step_idx: last, tick_ms: 0, nodes: move nodes, edges: move edges, active_locks: [],
+        tasks_completed: 0, tasks_failed: 0, total_attempts: 0, faults_injected: 0,
+        retries_scheduled: 0, duplicates_suppressed: 0, stale_or_conflict_rejected: 0,
+        budget_initial: budget, budget_remaining: budget, finished: false, halted: false, simulated: true,
+    }
+    if !events.is_empty() {
+        for index in 0..=last { apply_snapshot_event(mut step, events[index]) }
+    }
+    step
+}

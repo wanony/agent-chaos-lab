@@ -1,0 +1,1 @@
+<testsuite tests="1" failures="1" errors="0" skipped="0"><testcase name="synthetic"><failure message="ghp_FAKE00000000000000000000000000000000 alice@example.invalid /Users/example-dev/secret-repo/app.py">failure</failure></testcase></testsuite>

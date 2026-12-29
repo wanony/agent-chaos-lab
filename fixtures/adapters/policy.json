@@ -1,0 +1,1 @@
+{"project_id":"fictional-service","source_origin":"local-ci-demo","required_checks":[{"check_id":"unit-tests","kind":"test","allowed_producers":["junit"]},{"check_id":"peer-review","kind":"review","allowed_producers":["reviewer"]},{"check_id":"gh-ci","kind":"build","allowed_producers":["github-actions"]}]}

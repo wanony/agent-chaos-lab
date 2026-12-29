@@ -1,0 +1,5 @@
+Package {
+    name: "chaos.gate"
+    caps: []
+    test_caps: [.Fs, .Stdio]
+}

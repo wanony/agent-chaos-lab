@@ -1,0 +1,6 @@
+Package {
+    name: "chaos.sim"
+    caps: []
+    test_caps: [.Fs, .Scheduler, .Stdio]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

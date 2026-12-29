@@ -1,0 +1,221 @@
+namespace chaos.sim
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum ScenarioId {
+    NormalPass,
+    QuotaExhaustion,
+    DelayedService,
+    WorkerCrash,
+    DuplicateCompletion,
+    ConflictingWrites,
+    BudgetExhaustion,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum ActorId {
+    Orchestrator,
+    WorkerAlpha,
+    WorkerBeta,
+    ReviewerGate,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum NodeStatus {
+    Idle,
+    Working,
+    Faulted,
+    Crashed,
+    Verifying,
+    Committed,
+    Halted,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum EventKind {
+    ScenarioStart,
+    TaskDispatched,
+    ScopeLockAcquired,
+    ScopeLockReleased,
+    FaultQuotaExhausted,
+    FaultServiceTimeout,
+    FaultWorkerCrash,
+    RetryScheduled,
+    FailoverAssigned,
+    DuplicateCallbackReceived,
+    DuplicateSuppressed,
+    ConflictingWriteAttempt,
+    StaleRevisionRejected,
+    VerificationStarted,
+    VerificationPassed,
+    VerificationFailed,
+    CommitAccepted,
+    CommitRejected,
+    BudgetExhaustedHalt,
+    ScenarioFinished,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum Decision {
+    Accepted,
+    Rejected,
+    Observed,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum ReasonCode {
+    Ok,
+    OverlappingActiveWriter,
+    DuplicateCommit,
+    StaleRevision,
+    UnverifiedWork,
+    RetryLimitReached,
+    BudgetExhausted,
+    QuotaExhausted,
+    ServiceTimeout,
+    WorkerCrashed,
+    FailoverRecovered,
+    HaltedNoDispatch,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum ScenarioOutcome {
+    Passed,
+    Recovered,
+    HaltedUnrecoverable,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum InvariantId {
+    SingleActiveWriter,
+    AtMostOneCommitPerTask,
+    RejectStaleRevision,
+    FailedNeverVerified,
+    BoundedRetriesAndBudget,
+    TerminateOnUnrecoverable,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum EdgeStatus {
+    Idle,
+    Active,
+    Faulted,
+    Verified,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TraceEvent {
+    pub seq: u64,
+    pub tick_ms: u64,
+    pub actor: ActorId,
+    pub target: ActorId,
+    pub kind: EventKind,
+    pub task_id: str,
+    pub scope: str,
+    pub revision: u64,
+    pub attempt: u64,
+    pub decision: Decision,
+    pub reason: ReasonCode,
+    pub detail: str,
+    pub budget_remaining: u64,
+    pub simulated: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SimulationSummary {
+    pub scenario_outcome: ScenarioOutcome,
+    pub tasks_total: u64,
+    pub tasks_completed: u64,
+    pub tasks_failed: u64,
+    pub total_attempts: u64,
+    pub faults_injected: u64,
+    pub retries_scheduled: u64,
+    pub duplicates_suppressed: u64,
+    pub stale_or_conflict_rejected: u64,
+    pub budget_initial: u64,
+    pub budget_remaining: u64,
+    pub trace_hash_hex: str,
+    pub simulated: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InvariantCheck {
+    pub id: InvariantId,
+    pub name: str,
+    pub passed: bool,
+    pub observations: u64,
+    pub evidence: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Violation {
+    pub invariant: InvariantId,
+    pub seq: u64,
+    pub message: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct VerificationReport {
+    pub all_passed: bool,
+    pub invariants_checked: u64,
+    pub checks: Vec<InvariantCheck>,
+    pub violations: Vec<Violation>,
+    pub verifier_note: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SimulationTrace {
+    pub schema_version: u64,
+    pub simulated: bool,
+    pub disclaimer: str,
+    pub scenario_id: str,
+    pub scenario_title: str,
+    pub seed: u64,
+    pub max_retries: u64,
+    pub budget_limit: u64,
+    pub events: Vec<TraceEvent>,
+    pub summary: SimulationSummary,
+    pub verification: VerificationReport,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct NodeSnapshot {
+    pub actor: ActorId,
+    pub status: NodeStatus,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct EdgeSnapshot {
+    pub from_actor: ActorId,
+    pub to_actor: ActorId,
+    pub status: EdgeStatus,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ScopeLockSnapshot {
+    pub owner: ActorId,
+    pub scope: str,
+    pub task_id: str,
+    pub revision: u64,
+    pub attempt: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StepSnapshot {
+    pub step_idx: u64,
+    pub tick_ms: u64,
+    pub nodes: Vec<NodeSnapshot>,
+    pub edges: Vec<EdgeSnapshot>,
+    pub active_locks: Vec<ScopeLockSnapshot>,
+    pub tasks_completed: u64,
+    pub tasks_failed: u64,
+    pub total_attempts: u64,
+    pub faults_injected: u64,
+    pub retries_scheduled: u64,
+    pub duplicates_suppressed: u64,
+    pub stale_or_conflict_rejected: u64,
+    pub budget_initial: u64,
+    pub budget_remaining: u64,
+    pub finished: bool,
+    pub halted: bool,
+    pub simulated: bool,
+}

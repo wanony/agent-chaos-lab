@@ -1,0 +1,139 @@
+namespace chaos.sim
+
+pub fn scopes_overlap(a: str, b: str) -> bool {
+    a == b || a.starts_with("$b/") || b.starts_with("$a/")
+}
+
+priv struct Journal {
+    events: Vec<TraceEvent> = [],
+    remaining: u64,
+}
+
+priv fn emit(mut journal: Journal, work: Attempt, actor: ActorId, target: ActorId, kind: EventKind,
+             decision: Decision, reason: ReasonCode, detail: str) needs { ChaosClock } {
+    journal.events.push(TraceEvent {
+        seq: journal.events.len(), tick_ms: ChaosClock.now_ms(), actor, target, kind,
+        task_id: work.task_id.clone(), scope: work.scope.clone(), revision: work.revision,
+        attempt: work.number, decision, reason, detail: detail.clone(),
+        budget_remaining: journal.remaining, simulated: true,
+    })
+}
+
+priv fn close_lease(mut journal: Journal, work: Attempt, detail: str) needs { ChaosClock } {
+    emit(mut journal, work, .Orchestrator, work.worker, .ScopeLockReleased, .Accepted, .Ok, detail)
+}
+
+priv fn finish_work(mut journal: Journal, work: Attempt, duplicate: bool) needs { ChaosClock, ChaosRng } {
+    emit(mut journal, work, work.worker, .ReviewerGate, .VerificationStarted, .Observed, .Ok,
+        "Reviewer Gate inspects this revision")
+    let _ = ChaosClock.advance(5 + ChaosRng.next_bounded(17))
+    emit(mut journal, work, .ReviewerGate, work.worker, .VerificationPassed, .Accepted, .Ok,
+        "Reviewer Gate passed this revision")
+    emit(mut journal, work, .Orchestrator, work.worker, .CommitAccepted, .Accepted, .Ok,
+        "Verified revision committed once")
+    close_lease(mut journal, work, "Committed write lease released")
+    if duplicate {
+        let _ = ChaosClock.advance(1 + ChaosRng.next_bounded(11))
+        emit(mut journal, work, work.worker, .Orchestrator, .DuplicateCallbackReceived, .Observed, .DuplicateCommit,
+            "Simulated duplicate completion callback received")
+        emit(mut journal, work, .Orchestrator, work.worker, .DuplicateSuppressed, .Rejected, .DuplicateCommit,
+            "Callback suppressed because this task already committed")
+    }
+}
+
+priv fn reject_stale(mut journal: Journal, stale: Attempt, current_revision: u64, detail: str)
+    needs { ChaosClock } {
+    if stale.revision < current_revision {
+        emit(mut journal, stale, .Orchestrator, stale.worker, .StaleRevisionRejected, .Rejected, .StaleRevision, detail)
+    }
+}
+
+priv fn run_task(mut journal: Journal, scenario: ScenarioId, initial: Attempt, max_retries: u64,
+                 overlap: Option<Attempt>) -> Option<u64> needs { ChaosClock, ChaosRng, WorkerRuntime } {
+    let work = Attempt {
+        worker: initial.worker, task_id: initial.task_id.clone(), scope: initial.scope.clone(),
+        revision: initial.revision, number: initial.number,
+    }
+    let previous_timeout: Option<Attempt> = .None
+    while journal.remaining > 0 && work.number - 1 <= max_retries {
+        journal.remaining -= 1
+        emit(mut journal, work, .Orchestrator, work.worker, .TaskDispatched, .Accepted, .Ok,
+            "Dispatched one simulated attempt")
+        emit(mut journal, work, work.worker, .Orchestrator, .ScopeLockAcquired, .Accepted, .Ok,
+            "Simulated worker acquired the write lease")
+        if overlap is .Some(blocked) {
+            if work.number == 1 && scopes_overlap(work.scope, blocked.scope) {
+                emit(mut journal, blocked, blocked.worker, .Orchestrator, .ConflictingWriteAttempt,
+                    .Rejected, .OverlappingActiveWriter, "Overlapping write denied while Alpha holds the lease")
+                reject_stale(mut journal, blocked, work.revision,
+                    "Beta's stale commit denied against the current overlapping scope revision")
+            }
+        }
+        let result = WorkerRuntime.evaluate(scenario, work)
+        let _ = ChaosClock.advance(result.latency_ms)
+        if previous_timeout is .Some(late) {
+            reject_stale(mut journal, late, work.revision, "Late response arrived for a superseded revision")
+            previous_timeout = .None
+        }
+        let fault: (EventKind, ReasonCode, str) = match result.outcome {
+            .Ready | .DuplicateCompletion => {
+                finish_work(mut journal, work, result.outcome == .DuplicateCompletion)
+                return .Some(work.revision)
+            },
+            .QuotaExhausted => (.FaultQuotaExhausted, .QuotaExhausted, "Simulated provider quota exhausted"),
+            .TimedOut => (.FaultServiceTimeout, .ServiceTimeout, "Simulated service missed its deadline"),
+            .Crashed => (.FaultWorkerCrash, .WorkerCrashed, "Simulated worker crashed with the write lease held"),
+        }
+        let (kind, reason, detail) = fault
+        emit(mut journal, work, work.worker, .Orchestrator, kind, .Observed, reason, detail)
+        close_lease(mut journal, work, "Orchestrator reclaimed the interrupted write lease")
+        if journal.remaining == 0 || work.number > max_retries { break }
+
+        if result.outcome == .TimedOut {
+            previous_timeout = .Some(Attempt {
+                worker: work.worker, task_id: work.task_id.clone(), scope: work.scope.clone(),
+                revision: work.revision, number: work.number,
+            })
+        }
+        let failed_over = result.outcome == .QuotaExhausted || result.outcome == .Crashed
+        if failed_over {
+            work.worker = if work.worker == .WorkerAlpha { .WorkerBeta } else { .WorkerAlpha }
+        }
+        work.number += 1
+        work.revision += 1
+        emit(mut journal, work, .Orchestrator, work.worker, .RetryScheduled, .Accepted, reason,
+            "Scheduled retry at a fresh revision after virtual backoff")
+        let _ = ChaosClock.advance(30 + ChaosRng.next_bounded(71))
+        if failed_over {
+            emit(mut journal, work, .Orchestrator, work.worker, .FailoverAssigned, .Accepted, .Ok,
+                "Reassigned the retry to the other simulated worker")
+        }
+    }
+    let reason: ReasonCode = if journal.remaining == 0 { .BudgetExhausted } else { .RetryLimitReached }
+    emit(mut journal, work, .Orchestrator, work.worker, .BudgetExhaustedHalt, .Accepted, reason,
+        "No more attempts available. Orchestrator halted dispatch")
+    .None
+}
+
+pub fn run_simulation_with_services(scenario: ScenarioId, seed: u64) -> SimulationTrace
+    needs { ChaosClock, ChaosRng, WorkerRuntime } {
+    let plan = scenario_plan(scenario)
+    let journal = Journal { remaining: plan.budget }
+    let marker = Attempt { worker: .Orchestrator, task_id: "", scope: "", revision: 0, number: 0 }
+    emit(mut journal, marker, .Orchestrator, .Orchestrator, .ScenarioStart, .Observed, .Ok,
+        "Started offline simulation with seed $seed")
+    let overlap: Option<Attempt> = if plan.contested_write { .Some(plan.tasks[1].clone()) } else { .None }
+    let completed = run_task(mut journal, scenario, plan.tasks[0], plan.max_retries, overlap)
+    if completed is .Some(revision) {
+        if plan.tasks.len() == 2 {
+            let second = plan.tasks[1].clone()
+            if plan.contested_write {
+                second.revision = revision + 1
+            }
+            let _ = run_task(mut journal, scenario, second, plan.max_retries, .None)
+        }
+    }
+    emit(mut journal, marker, .Orchestrator, .Orchestrator, .ScenarioFinished, .Observed, .Ok,
+        "Offline simulation finished")
+    assemble_trace(scenario, seed, plan.max_retries, plan.budget, plan.tasks.len(), move journal.events)
+}

@@ -1,0 +1,181 @@
+namespace chaos.gate
+
+pub fn contract_version() -> u64 {
+    1u64
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum GateDecision {
+    Allow,
+    Hold,
+    Block,
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum GateReasonCode {
+    AllRequiredChecksPassed,
+    CandidateDirtyTree,
+    MissingRequiredCheck,
+    CheckFailed,
+    WrongRevisionStale,
+    WrongProjectOrSource,
+    ReceiptDirtyTree,
+    ProducerNotAllowed,
+    CheckKindMismatch,
+    DuplicateReceiptId,
+    DuplicateCheckReceipt,
+    ConflictingCheckReceipts,
+    InterruptedOrUnknownStatus,
+    UnsupportedSchemaVersion,
+    MalformedReceipt,
+    InvalidCandidatePolicy,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RequiredCheck {
+    pub check_id: str,
+    pub kind: str,
+    pub allowed_producers: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CandidateSpec {
+    pub schema_version: u64,
+    pub project_id: str,
+    pub candidate_revision: str,
+    pub working_tree_clean: bool,
+    pub source_origin: str,
+    pub required_checks: Vec<RequiredCheck>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EvidenceReceipt {
+    pub schema_version: u64,
+    pub receipt_id: str,
+    pub check_id: str,
+    pub kind: str,
+    pub status: str,
+    pub project_id: str,
+    pub revision: str,
+    pub working_tree_clean: bool,
+    pub producer: str,
+    pub source_origin: str,
+    pub origin: str,
+    pub recorded_at_utc: str,
+    pub summary: str,
+    pub artifact_ref: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ParsedReceipt {
+    pub index: u64,
+    pub receipt: Option<EvidenceReceipt>,
+    pub malformed_reason: Option<str>,
+    pub extra_fields: Vec<str>,
+    pub has_duplicate_json_key: bool,
+    // Malformed entries still reserve their IDs and can be associated with a required check.
+    pub receipt_id_hints: Vec<str> = [],
+    pub check_id_hint: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ParseError {
+    pub message: str,
+    pub offset: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GateReason {
+    pub code: GateReasonCode,
+    pub decision: GateDecision,
+    pub check_id: str,
+    pub receipt_id: str,
+    pub detail: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CheckObservation {
+    pub check_id: str,
+    pub kind: str,
+    pub candidate_revision: str,
+    pub observed_revision: str,
+    pub observed_status: str,
+    pub producer: str,
+    pub verdict: str,
+    pub matched_receipts: u64,
+    pub eligible_receipts: u64,
+    pub rejected_receipts: u64,
+    pub primary_reason: GateReasonCode,
+    pub evidence_note: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReceiptRejection {
+    pub receipt_id: str,
+    pub check_id: str,
+    pub code: GateReasonCode,
+    pub observed_revision: str,
+    pub status: str,
+    pub detail: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ObservedFacts {
+    pub required_checks_total: u64,
+    pub receipts_total: u64,
+    pub checks_passed: u64,
+    pub checks_failed: u64,
+    pub receipts_stale_or_wrong_rev: u64,
+    pub receipts_duplicate_or_conflict: u64,
+    pub receipts_unknown_or_interrupted: u64,
+    pub receipts_malformed_or_unsupported: u64,
+    pub unrecognized_extra_fields: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct NaiveBaselineComparison {
+    pub naive_allows: bool,
+    pub naive_label: str,
+    pub diverges_from_gate: bool,
+    pub explanation: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GateReport {
+    pub schema_version: u64,
+    pub decision: GateDecision,
+    pub exit_code: u8,
+    pub project_id: str,
+    pub candidate_revision: str,
+    pub working_tree_clean: bool,
+    pub source_origin: str,
+    pub reasons: Vec<GateReason>,
+    pub observed_facts: ObservedFacts,
+    pub uncertainty: Vec<str>,
+    pub next_action: str,
+    pub check_observations: Vec<CheckObservation>,
+    pub rejected_receipts: Vec<ReceiptRejection>,
+    pub naive_baseline: NaiveBaselineComparison,
+    pub report_hash_hex: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DemoCase {
+    pub case_id: str,
+    pub title: str,
+    pub description: str,
+    pub origin_label: str,
+    pub expected_decision: GateDecision,
+    pub expected_exit_code: u8,
+    pub candidate: CandidateSpec,
+    pub receipts: Vec<ParsedReceipt>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DemoBundle {
+    pub schema_version: u64,
+    pub bundle_title: str,
+    pub source_origin: str,
+    pub disclaimer: str,
+    pub cases: Vec<DemoCase>,
+}

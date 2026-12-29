@@ -1,0 +1,72 @@
+[
+  {
+    "id": "normal_pass",
+    "title": "Normal Pass",
+    "description": "Two synthetic tasks complete and pass Reviewer Gate verification.",
+    "default_seed": 42,
+    "expected_outcome": "Passed",
+    "key_fault": "Ok",
+    "key_invariant": "FailedNeverVerified",
+    "simulated": true
+  },
+  {
+    "id": "quota_exhaustion",
+    "title": "Quota Exhaustion",
+    "description": "Worker Alpha hits a simulated quota limit. Worker Beta takes over after backoff and the remaining task completes.",
+    "default_seed": 42,
+    "expected_outcome": "Recovered",
+    "key_fault": "QuotaExhausted",
+    "key_invariant": "BoundedRetriesAndBudget",
+    "simulated": true
+  },
+  {
+    "id": "delayed_service",
+    "title": "Delayed Service",
+    "description": "A simulated timeout triggers a retry. The late response is rejected after the revision advances.",
+    "default_seed": 108,
+    "expected_outcome": "Recovered",
+    "key_fault": "ServiceTimeout",
+    "key_invariant": "RejectStaleRevision",
+    "simulated": true
+  },
+  {
+    "id": "worker_crash",
+    "title": "Worker Crash",
+    "description": "Worker Alpha crashes while holding the synthetic write lease. The orchestrator reclaims it and Worker Beta replays the task.",
+    "default_seed": 77,
+    "expected_outcome": "Recovered",
+    "key_fault": "WorkerCrashed",
+    "key_invariant": "SingleActiveWriter",
+    "simulated": true
+  },
+  {
+    "id": "duplicate_completion",
+    "title": "Duplicate Completion",
+    "description": "A duplicate completion callback is suppressed after Reviewer Gate accepts the first commit.",
+    "default_seed": 204,
+    "expected_outcome": "Recovered",
+    "key_fault": "DuplicateCommit",
+    "key_invariant": "AtMostOneCommitPerTask",
+    "simulated": true
+  },
+  {
+    "id": "conflicting_writes",
+    "title": "Conflicting Writes",
+    "description": "Worker Beta is denied an overlapping write and a stale commit. It retries on a fresh revision after Worker Alpha releases the lease.",
+    "default_seed": 311,
+    "expected_outcome": "Recovered",
+    "key_fault": "OverlappingActiveWriter",
+    "key_invariant": "SingleActiveWriter",
+    "simulated": true
+  },
+  {
+    "id": "budget_exhaustion",
+    "title": "Budget Exhaustion",
+    "description": "Persistent simulated timeouts use up the attempt budget. The orchestrator halts with no committed work.",
+    "default_seed": 509,
+    "expected_outcome": "HaltedUnrecoverable",
+    "key_fault": "BudgetExhausted",
+    "key_invariant": "TerminateOnUnrecoverable",
+    "simulated": true
+  }
+]

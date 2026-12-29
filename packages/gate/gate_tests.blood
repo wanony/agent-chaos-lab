@@ -1,0 +1,981 @@
+namespace chaos.gate
+
+priv fn test_candidate() -> CandidateSpec {
+    CandidateSpec {
+        schema_version: 1, project_id: "fictional-ledger", candidate_revision: "rev2",
+        working_tree_clean: true, source_origin: "test",
+        required_checks: [RequiredCheck { check_id: "unit-tests", kind: "test", allowed_producers: ["test-runner"] }],
+    }
+}
+
+priv fn test_receipt(status: str) -> EvidenceReceipt {
+    EvidenceReceipt {
+        schema_version: 1, receipt_id: "r1", check_id: "unit-tests", kind: "test", status: status.clone(),
+        project_id: "fictional-ledger", revision: "rev2", working_tree_clean: true,
+        producer: "test-runner", source_origin: "test", origin: "test", recorded_at_utc: "2026-12-27T00:00:00Z",
+        summary: "test result", artifact_ref: "test.txt",
+    }
+}
+
+priv fn evaluate_one(candidate: CandidateSpec, receipt: EvidenceReceipt) -> GateReport {
+    evaluate_gate_clean(candidate, [receipt.clone()])
+}
+
+priv fn receipt_json(receipt: EvidenceReceipt) -> str {
+    "[${std.json.encode(receipt)}]"
+}
+
+priv fn has_reason(report: GateReport, code: GateReasonCode) -> bool {
+    report.reasons.any { reason => reason.code == code }
+}
+
+priv fn assert_decision(report: GateReport, decision: GateDecision, code: GateReasonCode) {
+    assert report.decision == decision
+    assert report.exit_code == gate_exit_code(decision)
+    assert has_reason(report, code)
+}
+
+test "malformed JSON syntax, trailing values and wrong root types fail cleanly" {
+    let candidate = std.json.encode(test_candidate())
+    for bad in ["", " \t\r\n", "{", "[]", "true", "null", "$candidate trailing", "$candidate {}"] {
+        assert parse_candidate_json(bad).is_err()
+    }
+    for bad in ["", "[", "[{},]", "[{\"x\":01}]", "[{\"x\":\"\\x\"}]", "[] {}", "[]garbage", "{}"] {
+        assert parse_receipts_json(bad).is_err()
+    }
+    assert parse_demo_bundle_json("[]").is_err()
+    assert parse_demo_bundle_json("{} false").is_err()
+    assert parse_candidate_json("  $candidate\r\n ").is_ok()
+    assert parse_receipts_json("  []\r\n ").is_ok()
+}
+
+test "duplicate candidate keys are rejected even when escaped or nested" {
+    let candidate = std.json.encode(test_candidate())
+    assert parse_candidate_json("{\"schema\\u005fversion\":1,${candidate[1..candidate.len()]}").is_err()
+    assert parse_candidate_json("{\"metadata\":{\"arbitrary\":0,\"arbitrary\":1},${candidate[1..candidate.len()]}").is_err()
+    assert parse_candidate_json("{\"metadata\":[{\"x\":0,\"x\":1}],${candidate[1..candidate.len()]}").is_err()
+    let check = "{\"check_id\":\"a\",\"check_id\":\"b\",\"kind\":\"build\",\"allowed_producers\":[]}"
+    let json = "{\"schema_version\":1,\"project_id\":\"p\",\"candidate_revision\":\"r\",\"working_tree_clean\":true,\"source_origin\":\"local\",\"required_checks\":[$check]}"
+    assert parse_candidate_json(json).is_err()
+}
+
+test "receipt duplicate keys become explicit rejections and reserve every supplied ID" {
+    let candidate = std.json.encode(test_candidate())
+    let receipt = std.json.encode(test_receipt("passed"))
+    let duplicate = "{\"receipt\\u005fid\":\"other\",${receipt[1..receipt.len()]}"
+    let source = "[$duplicate,$receipt]"
+    let parsed = parse_receipts_json(source).value()?
+    assert parsed.len() == 2
+    assert parsed[0].has_duplicate_json_key
+    assert parsed[0].receipt.is_none()
+    assert parsed[0].receipt_id_hints.len() == 2
+    let report = evaluate_gate_json(candidate, source).value()?
+    assert_decision(report, .Hold, .MalformedReceipt)
+    assert has_reason(report, .DuplicateReceiptId)
+    assert report.observed_facts.receipts_malformed_or_unsupported == 1
+    assert report.observed_facts.receipts_duplicate_or_conflict == 1
+    assert report.check_observations[0].verdict == "REJECTED"
+
+    let nested = "{\"extra\":[{\"trust\":false,\"trust\":true}],${receipt[1..receipt.len()]}"
+    let nested_report = evaluate_gate_json(candidate, "[$nested]").value()?
+    assert_decision(nested_report, .Hold, .MalformedReceipt)
+    assert nested_report.observed_facts.unrecognized_extra_fields == 1
+}
+
+test "invalid receipt entry types and fields are retained with diagnostics" {
+    let candidate = std.json.encode(test_candidate())
+    let malformed = "[null, false, 1, [], {\"receipt_id\":\"r1\",\"check_id\":\"unit-tests\",\"status\":true}]"
+    let parsed = parse_receipts_json(malformed).value()?
+    assert parsed.len() == 5
+    for i in 0..parsed.len() {
+        assert parsed[i].index == i
+        assert parsed[i].receipt.is_none()
+        assert parsed[i].malformed_reason.is_some()
+    }
+    let report = evaluate_gate_json(candidate, malformed).value()?
+    assert_decision(report, .Hold, .MalformedReceipt)
+    assert report.observed_facts.receipts_malformed_or_unsupported == 5
+    assert report.check_observations[0].verdict == "REJECTED"
+
+    let wrong_type = "{\"schema_version\":1,\"project_id\":\"p\",\"candidate_revision\":\"r\",\"working_tree_clean\":1,\"source_origin\":\"local\",\"required_checks\":[]}"
+    assert parse_candidate_json(wrong_type).is_err()
+    let receipt = std.json.encode(test_receipt("passed"))
+    let batch = "[{\"receipt_id\":\"r1\",\"status\":7},$receipt]"
+    let duplicate = evaluate_gate_json(candidate, batch).value()?
+    assert_decision(duplicate, .Hold, .DuplicateReceiptId)
+    assert duplicate.observed_facts.checks_passed == 0
+}
+
+test "unsupported candidate and receipt schema versions hold with valid JSON" {
+    for version in [0u64, 2u64, 99u64] {
+        let candidate = test_candidate()
+        candidate.schema_version = version
+        let receipt = test_receipt("passed")
+        let unsupported_candidate = evaluate_gate_json(std.json.encode(candidate), receipt_json(receipt)).value()?
+        assert_decision(unsupported_candidate, .Hold, .UnsupportedSchemaVersion)
+        receipt.schema_version = version
+        let unsupported_receipt = evaluate_gate_json(std.json.encode(test_candidate()), receipt_json(receipt)).value()?
+        assert_decision(unsupported_receipt, .Hold, .UnsupportedSchemaVersion)
+        assert unsupported_receipt.observed_facts.receipts_malformed_or_unsupported == 1
+    }
+}
+
+test "unknown and interrupted statuses hold and count as unverified" {
+    for status in ["skipped", "ok", "", "interrupted", "unknown"] {
+        let report = evaluate_one(test_candidate(), test_receipt(status))
+        assert_decision(report, .Hold, .InterruptedOrUnknownStatus)
+        assert report.observed_facts.receipts_unknown_or_interrupted == 1
+        assert report.check_observations[0].verdict == "UNKNOWN"
+    }
+}
+
+test "empty and partial evidence hold with missing check observations" {
+    let candidate = test_candidate()
+    let empty = evaluate_gate_clean(candidate, [])
+    assert_decision(empty, .Hold, .MissingRequiredCheck)
+    assert empty.check_observations[0].verdict == "MISSING"
+    candidate.required_checks.push(RequiredCheck { check_id: "review", kind: "review", allowed_producers: [] })
+    let partial = evaluate_one(candidate, test_receipt("passed"))
+    assert_decision(partial, .Hold, .MissingRequiredCheck)
+    assert partial.observed_facts.checks_passed == 1
+    assert partial.check_observations[1].verdict == "MISSING"
+}
+
+test "latest passing evidence from an older revision diverges from the gate" {
+    let receipt = test_receipt("passed")
+    receipt.revision = "rev1"
+    let report = evaluate_one(test_candidate(), receipt)
+    assert_decision(report, .Hold, .WrongRevisionStale)
+    assert report.exit_code == 3
+    assert report.naive_baseline.naive_allows
+    assert report.naive_baseline.diverges_from_gate
+    assert report.observed_facts.receipts_stale_or_wrong_rev == 1
+    assert report.check_observations[0].verdict == "STALE"
+    assert report.check_observations[0].observed_revision == "rev1"
+}
+
+test "wrong projects, producers, kinds and dirty receipt trees are rejected" {
+    let candidate = test_candidate()
+    let receipt = test_receipt("passed")
+    receipt.project_id = "unrelated"
+    assert_decision(evaluate_one(candidate, receipt), .Hold, .WrongProjectOrSource)
+    receipt.project_id = candidate.project_id.clone()
+    receipt.producer = "unlisted"
+    assert_decision(evaluate_one(candidate, receipt), .Hold, .ProducerNotAllowed)
+    candidate.required_checks[0].allowed_producers = []
+    assert_decision(evaluate_one(candidate, receipt), .Allow, .AllRequiredChecksPassed)
+    receipt.kind = "review"
+    assert_decision(evaluate_one(candidate, receipt), .Hold, .CheckKindMismatch)
+    receipt.kind = "test"
+    receipt.working_tree_clean = false
+    assert_decision(evaluate_one(candidate, receipt), .Hold, .ReceiptDirtyTree)
+    candidate.working_tree_clean = false
+    assert_decision(evaluate_one(candidate, receipt), .Block, .CandidateDirtyTree)
+}
+
+test "repeated receipt IDs, duplicate checks and conflicting results have separate outcomes" {
+    let candidate = test_candidate()
+    let pass = test_receipt("passed")
+    let other = pass.clone()
+    let repeated = evaluate_gate_clean(candidate, [pass.clone(), other.clone()])
+    assert_decision(repeated, .Hold, .DuplicateReceiptId)
+    assert repeated.observed_facts.receipts_duplicate_or_conflict == 1
+    other.receipt_id = "r2"
+    let duplicate = evaluate_gate_clean(candidate, [pass.clone(), other.clone()])
+    assert_decision(duplicate, .Hold, .DuplicateCheckReceipt)
+    assert duplicate.check_observations[0].verdict == "DUPLICATE"
+    other.status = "failed"
+    let conflict = evaluate_gate_clean(candidate, [other.clone(), pass.clone()])
+    assert_decision(conflict, .Block, .ConflictingCheckReceipts)
+    assert conflict.check_observations[0].verdict == "CONFLICT"
+    assert conflict.naive_baseline.diverges_from_gate
+}
+
+test "unrelated receipts are still validated for duplicates, schema and unknown statuses" {
+    let candidate = test_candidate()
+    let pass = test_receipt("passed")
+    let unrelated = test_receipt("interrupted")
+    unrelated.check_id = "optional-check"
+    let report = evaluate_gate_clean(candidate, [pass.clone(), unrelated.clone()])
+    assert_decision(report, .Hold, .DuplicateReceiptId)
+    assert has_reason(report, .InterruptedOrUnknownStatus)
+    assert report.observed_facts.checks_passed == 0
+    assert report.check_observations[0].verdict == "DUPLICATE"
+    let reversed = evaluate_gate_clean(candidate, [unrelated.clone(), pass.clone()])
+    assert_decision(reversed, .Hold, .DuplicateReceiptId)
+    assert has_reason(reversed, .InterruptedOrUnknownStatus)
+    assert reversed.observed_facts.checks_passed == 0
+    assert reversed.check_observations[0].verdict == "DUPLICATE"
+    unrelated.receipt_id = "r2"
+    unrelated.schema_version = 2
+    assert_decision(evaluate_gate_clean(candidate, [pass.clone(), unrelated.clone()]), .Hold, .UnsupportedSchemaVersion)
+}
+
+test "ignored fields confer no authority over stale, missing or failed evidence" {
+    let candidate = std.json.encode(test_candidate())
+    for mode in ["stale", "missing", "failed", "passing"] {
+        let receipt = test_receipt("passed")
+        if mode == "stale" { receipt.revision = "rev1" }
+        if mode == "missing" { receipt.check_id = "optional" }
+        if mode == "failed" { receipt.status = "failed" }
+        let json = std.json.encode(receipt)
+        let batch = "[{\"trusted\":true,\"override\":\"allow\",\"command\":\"echo pwn\",${json[1..json.len()]}]"
+        let report = evaluate_gate_json(candidate, batch).value()?
+        assert report.observed_facts.unrecognized_extra_fields == 3
+        assert (report.uncertainty.any { note => note.contains("trusted") && note.contains("override") && note.contains("command") && note.contains("never executed") })
+        if mode == "failed" {
+            assert_decision(report, .Block, .CheckFailed)
+        } else if mode == "passing" {
+            assert_decision(report, .Allow, .AllRequiredChecksPassed)
+        } else {
+            assert_decision(report, .Hold, .MissingRequiredCheck)
+        }
+    }
+}
+
+test "current pass, current failure and invalid candidate policies return CI codes" {
+    let candidate = test_candidate()
+    let pass = test_receipt("passed")
+    let passed = evaluate_one(candidate, pass)
+    assert_decision(passed, .Allow, .AllRequiredChecksPassed)
+    assert passed.exit_code == 0
+    assert passed.observed_facts.checks_passed == 1
+    let failed = evaluate_one(candidate, test_receipt("failed"))
+    assert_decision(failed, .Block, .CheckFailed)
+    assert failed.exit_code == 1
+    assert failed.observed_facts.checks_failed == 1
+    candidate.required_checks.push(candidate.required_checks[0].clone())
+    assert_decision(evaluate_one(candidate, pass), .Block, .InvalidCandidatePolicy)
+    candidate.required_checks = []
+    assert_decision(evaluate_one(candidate, pass), .Block, .InvalidCandidatePolicy)
+    candidate.required_checks = [RequiredCheck { check_id: "", kind: "other", allowed_producers: [] }]
+    assert_decision(evaluate_one(candidate, pass), .Block, .InvalidCandidatePolicy)
+    candidate.project_id = ""
+    candidate.candidate_revision = ""
+    assert_decision(evaluate_one(candidate, pass), .Block, .InvalidCandidatePolicy)
+}
+
+test "reports and hashes are deterministic for equivalent parsed inputs" {
+    let candidate = std.json.encode(test_candidate())
+    let receipts = receipt_json(test_receipt("passed"))
+    let first = evaluate_gate_json(candidate, receipts).value()?
+    let repeat = evaluate_gate_json("\n$candidate  ", " $receipts\n").value()?
+    assert first.report_hash_hex.len() == 16
+    assert first.report_hash_hex == repeat.report_hash_hex
+    assert serialize_gate_report_json(first) == serialize_gate_report_json(repeat)
+    let different = evaluate_one(test_candidate(), test_receipt("failed"))
+    assert first.report_hash_hex != different.report_hash_hex
+}
+
+test "all five clearly labeled built-in cases match their expected decisions and exit codes" {
+    let bundle = builtin_demo_bundle()
+    let ids = ["base_pass", "stale_after_change", "current_fail", "current_pass", "edge_duplicate_unknown"]
+    assert bundle.cases.len() == ids.len()
+    assert bundle.source_origin == "SIMULATED FALLBACK"
+    for i in 0..ids.len() {
+        let entry = bundle.cases[i]
+        assert entry.case_id == ids[i]
+        assert entry.origin_label == "SIMULATED FALLBACK"
+        let report = evaluate_gate(entry.candidate, entry.receipts)
+        assert report.decision == entry.expected_decision
+        assert report.exit_code == entry.expected_exit_code
+    }
+}
+
+test "demo envelope parses raw receipts and rejects duplicates and wrong metadata types" {
+    let candidate = std.json.encode(test_candidate())
+    let receipt = std.json.encode(test_receipt("passed"))
+    let metadata = "\"case_id\":\"one\",\"title\":\"One\",\"description\":\"one case\",\"origin_label\":\"test\",\"expected_decision\":\"Allow\",\"expected_exit_code\":0"
+    let entry = "{$metadata,\"candidate\":$candidate,\"receipts\":[$receipt]}"
+    let envelope = "\"schema_version\":1,\"bundle_title\":\"demo\",\"source_origin\":\"test\",\"disclaimer\":\"test\""
+    let bundle = parse_demo_bundle_json("{$envelope,\"cases\":[$entry]}").value()?
+    assert bundle.cases.len() == 1
+    assert bundle.cases[0].receipts[0].receipt.is_some()
+    assert bundle.cases[0].expected_decision == .Allow
+    assert parse_demo_bundle_json("{$envelope,\"schema_version\":1,\"cases\":[$entry]}").is_err()
+    assert parse_demo_bundle_json("{$envelope,\"cases\":[{\"case_id\":\"copy\",${entry[1..entry.len()]}]}").is_err()
+    assert parse_demo_bundle_json("{$envelope,\"cases\":[{$metadata,\"candidate\":$candidate,\"receipts\":{}}]}").is_err()
+
+    let duplicate = "{\"receipt_id\":\"r0\",${receipt[1..receipt.len()]}"
+    let suspect = parse_demo_bundle_json("{$envelope,\"cases\":[{$metadata,\"candidate\":$candidate,\"receipts\":[$duplicate]}]}").value()?
+    assert suspect.cases[0].receipts[0].has_duplicate_json_key
+}
+
+test "canonical source_origin matching and strict candidate keys are enforced" {
+    let candidate = test_candidate()
+    let receipt = test_receipt("passed")
+
+    // Empty candidate source_origin blocks with InvalidCandidatePolicy
+    let empty_cand_src = candidate.clone()
+    empty_cand_src.source_origin = ""
+    assert_decision(evaluate_one(empty_cand_src, receipt), .Block, .InvalidCandidatePolicy)
+
+    // Empty receipt source_origin holds with MalformedReceipt
+    let empty_rcpt_src = receipt.clone()
+    empty_rcpt_src.source_origin = ""
+    assert_decision(evaluate_one(candidate, empty_rcpt_src), .Hold, .MalformedReceipt)
+
+    // Mismatched source_origin holds even when project_id and human-readable origin match
+    let wrong_cand_src = candidate.clone()
+    wrong_cand_src.source_origin = "unrelated-source"
+    assert_decision(evaluate_one(wrong_cand_src, receipt), .Hold, .WrongProjectOrSource)
+
+    let wrong_rcpt_src = receipt.clone()
+    wrong_rcpt_src.source_origin = "fork-source"
+    assert_decision(evaluate_one(candidate, wrong_rcpt_src), .Hold, .WrongProjectOrSource)
+
+    // Unrecognized extra keys on CandidateSpec or RequiredCheck fail parsing
+    let cand_json = std.json.encode(candidate)
+    assert parse_candidate_json("{\"trusted\":true,${cand_json[1..cand_json.len()]}").is_err()
+    let bad_check = "{\"check_id\":\"a\",\"kind\":\"build\",\"allowed_producers\":[],\"extra\":1}"
+    let bad_cand = "{\"schema_version\":1,\"project_id\":\"p\",\"candidate_revision\":\"r\",\"working_tree_clean\":true,\"source_origin\":\"local\",\"required_checks\":[$bad_check]}"
+    assert parse_candidate_json(bad_cand).is_err()
+}
+
+test "duplicate evidence preserves confirmed failures and excludes unknown statuses from conflicts" {
+    let candidate = test_candidate()
+    let pass = test_receipt("passed")
+    let fail1 = test_receipt("failed")
+    let fail2 = test_receipt("failed")
+    fail2.receipt_id = "r2"
+
+    // Two distinct failures still Block and report checks_failed == 1
+    let two_fails = evaluate_gate_clean(candidate, [fail1.clone(), fail2.clone()])
+    assert_decision(two_fails, .Block, .CheckFailed)
+    assert has_reason(two_fails, .DuplicateCheckReceipt)
+    assert two_fails.observed_facts.checks_failed == 1
+    assert two_fails.check_observations[0].verdict == "FAIL"
+
+    // Duplicate receipt_id with pass+fail Blocks regardless of order
+    for order_idx in 0..2 {
+        let batch: Vec<EvidenceReceipt> = if order_idx == 0 {
+            [pass.clone(), fail1.clone()]
+        } else {
+            [fail1.clone(), pass.clone()]
+        }
+        let report = evaluate_gate_clean(candidate, batch)
+        assert_decision(report, .Block, .CheckFailed)
+        assert has_reason(report, .DuplicateReceiptId)
+        assert report.observed_facts.checks_failed == 1
+        assert report.observed_facts.checks_passed == 0
+        assert report.observed_facts.receipts_duplicate_or_conflict == 1
+        assert report.check_observations[0].verdict == "FAIL"
+    }
+
+    // Pass + interrupted holds as UNKNOWN without becoming a pass/fail conflict
+    let interrupted = test_receipt("interrupted")
+    interrupted.receipt_id = "r2"
+    let pass_int = evaluate_gate_clean(candidate, [pass.clone(), interrupted.clone()])
+    assert_decision(pass_int, .Hold, .InterruptedOrUnknownStatus)
+    assert !has_reason(pass_int, .ConflictingCheckReceipts)
+    assert pass_int.observed_facts.checks_passed == 0
+    assert pass_int.check_observations[0].verdict == "UNKNOWN"
+
+    // Fail + interrupted still Blocks on the confirmed failure
+    let fail_int = evaluate_gate_clean(candidate, [fail1.clone(), interrupted.clone()])
+    assert_decision(fail_int, .Block, .CheckFailed)
+    assert has_reason(fail_int, .InterruptedOrUnknownStatus)
+    assert fail_int.observed_facts.checks_failed == 1
+}
+
+test "empty demo bundles, duplicate case IDs and invalid UTC timestamps are rejected" {
+    let candidate = std.json.encode(test_candidate())
+    let receipt = std.json.encode(test_receipt("passed"))
+    let envelope = "\"schema_version\":1,\"bundle_title\":\"demo\",\"source_origin\":\"test\",\"disclaimer\":\"test\""
+    let meta1 = "\"case_id\":\"one\",\"title\":\"One\",\"description\":\"one\",\"origin_label\":\"test\",\"expected_decision\":\"Allow\",\"expected_exit_code\":0"
+    let meta_empty = "\"case_id\":\"\",\"title\":\"Empty\",\"description\":\"empty\",\"origin_label\":\"test\",\"expected_decision\":\"Allow\",\"expected_exit_code\":0"
+    let entry1 = "{$meta1,\"candidate\":$candidate,\"receipts\":[$receipt]}"
+    let entry_empty = "{$meta_empty,\"candidate\":$candidate,\"receipts\":[$receipt]}"
+
+    assert parse_demo_bundle_json("{$envelope,\"cases\":[]}").is_err()
+    assert parse_demo_bundle_json("{$envelope,\"cases\":[$entry_empty]}").is_err()
+    assert parse_demo_bundle_json("{$envelope,\"cases\":[$entry1,$entry1]}").is_err()
+
+    // Invalid UTC timestamps hold as MalformedReceipt; valid RFC-3339 UTC timestamps pass
+    for bad_ts in ["yesterday", "2026-13-01T00:00:00Z", "2026-02-29T00:00:00Z", "2026-12-27T24:00:00Z", "2026-12-27T00:00:00+00:00"] {
+        let r = test_receipt("passed")
+        r.recorded_at_utc = bad_ts.clone()
+        assert_decision(evaluate_one(test_candidate(), r), .Hold, .MalformedReceipt)
+    }
+    for ok_ts in ["2026-12-27T00:00:00Z", "2024-02-29T23:59:59.123Z"] {
+        let r = test_receipt("passed")
+        r.recorded_at_utc = ok_ts.clone()
+        assert_decision(evaluate_one(test_candidate(), r), .Allow, .AllRequiredChecksPassed)
+    }
+}
+
+test "confirmed failure stays Block with failing observation across extra passes and long UTC fractions pass" {
+    let candidate = test_candidate()
+    let fail1 = test_receipt("failed")
+    fail1.summary = "unit test failed on rev2"
+    let pass1 = test_receipt("passed")
+    pass1.summary = "duplicate pass with same ID"
+    let pass2 = test_receipt("passed")
+    pass2.receipt_id = "r2"
+    pass2.summary = "eligible pass r2"
+    let pass3 = test_receipt("passed")
+    pass3.receipt_id = "r3"
+    pass3.summary = "eligible pass r3"
+
+    // Three-receipt batch displays failing receipt, never passing receipt
+    let three_batches: Vec<Vec<EvidenceReceipt>> = [
+        [fail1.clone(), pass1.clone(), pass2.clone()],
+        [pass2.clone(), pass1.clone(), fail1.clone()],
+    ]
+    for batch in three_batches {
+        let rep = evaluate_gate_clean(candidate, batch)
+        assert_decision(rep, .Block, .CheckFailed)
+        assert has_reason(rep, .DuplicateReceiptId)
+        assert rep.observed_facts.checks_failed == 1
+        assert rep.observed_facts.checks_passed == 0
+        assert rep.check_observations[0].verdict == "FAIL"
+        assert rep.check_observations[0].observed_status == "failed"
+        assert rep.check_observations[0].primary_reason == .CheckFailed
+        assert rep.check_observations[0].matched_receipts == 3u64
+        assert rep.check_observations[0].eligible_receipts == 1u64
+        assert rep.check_observations[0].rejected_receipts == 2u64
+        assert rep.check_observations[0].evidence_note == "Required check failed (3 receipt(s), 1 eligible, 2 rejected)."
+        let rep_json = serialize_gate_report_json(rep)
+        let rep_md = render_gate_report_markdown(rep, .None)
+        assert !rep_json.contains("unit test failed on rev2") && !rep_md.contains("unit test failed on rev2")
+        assert !rep_json.contains("duplicate pass with same ID") && !rep_md.contains("duplicate pass with same ID")
+        assert !rep_json.contains("eligible pass r2") && !rep_md.contains("eligible pass r2")
+    }
+
+    // Four-receipt batch with two eligible passes preserves Block and failing observation in any order
+    let four_batches: Vec<Vec<EvidenceReceipt>> = [
+        [fail1.clone(), pass1.clone(), pass2.clone(), pass3.clone()],
+        [pass2.clone(), pass3.clone(), pass1.clone(), fail1.clone()],
+        [pass2.clone(), fail1.clone(), pass3.clone(), pass1.clone()],
+        [pass1.clone(), pass2.clone(), fail1.clone(), pass3.clone()],
+    ]
+    for batch in four_batches {
+        let rep = evaluate_gate_clean(candidate, batch)
+        assert_decision(rep, .Block, .CheckFailed)
+        assert has_reason(rep, .DuplicateReceiptId)
+        assert has_reason(rep, .DuplicateCheckReceipt)
+        assert rep.observed_facts.checks_failed == 1
+        assert rep.observed_facts.checks_passed == 0
+        assert rep.check_observations[0].verdict == "FAIL"
+        assert rep.check_observations[0].observed_status == "failed"
+        assert rep.check_observations[0].primary_reason == .CheckFailed
+        assert rep.check_observations[0].matched_receipts == 4u64
+        assert rep.check_observations[0].eligible_receipts == 2u64
+        assert rep.check_observations[0].rejected_receipts == 2u64
+        assert rep.check_observations[0].evidence_note == "Required check failed (4 receipt(s), 2 eligible, 2 rejected)."
+        let rep_json = serialize_gate_report_json(rep)
+        let rep_md = render_gate_report_markdown(rep, .None)
+        assert !rep_json.contains("unit test failed on rev2") && !rep_md.contains("unit test failed on rev2")
+        assert !rep_json.contains("eligible pass r3") && !rep_md.contains("eligible pass r3")
+    }
+
+    // RFC-3339 allows 1+ fractional second digits; empty fraction remains malformed
+    for ok_ts in ["2024-02-29T23:59:59.1234567890Z", "2026-12-27T00:00:00.123456789012Z"] {
+        let r = test_receipt("passed")
+        r.recorded_at_utc = ok_ts.clone()
+        assert_decision(evaluate_one(candidate, r), .Allow, .AllRequiredChecksPassed)
+    }
+    let bad_frac = test_receipt("passed")
+    bad_frac.recorded_at_utc = "2026-12-27T00:00:00.Z"
+    assert_decision(evaluate_one(candidate, bad_frac), .Hold, .MalformedReceipt)
+}
+
+test "receipt files accept an object or array and preserve offsets and receipt metadata" {
+    let receipt = test_receipt("passed")
+    let raw = std.json.encode(receipt)
+    let object = parse_receipt_file_json(" \r\n$raw ", 4u64).value()?
+    assert object.len() == 1
+    assert object[0].index == 4
+    assert object[0].receipt == .Some(receipt.clone())
+    assert object[0].receipt_id_hints.is_empty()
+
+    let decorated = "{\"unrecognized\":true,${raw[1..raw.len()]}"
+    let batch = "[$raw,$decorated,null]"
+    let array = parse_receipt_file_json(batch, 5u64).value()?
+    assert array.len() == 3
+    assert array[0].index == 5
+    assert array[1].index == 6
+    assert array[2].index == 7
+    assert array[0].receipt == .Some(receipt.clone())
+    assert array[1].extra_fields == ["unrecognized"]
+    assert array[2].malformed_reason.is_some()
+    assert parse_receipt_file_json(batch, 0u64).value()? == parse_receipts_json(batch).value()?
+    assert parse_receipt_file_json("[]", 8u64).value()?.is_empty()
+    assert parse_receipt_file_json(batch, std.u64.MAX).is_err()
+
+    let duplicate = "{\"receipt\\u005fid\":\"other\",${decorated[1..decorated.len()]}"
+    let parsed = parse_receipt_file_json(duplicate, 8u64).value()?
+    assert parsed[0].index == 8
+    assert parsed[0].has_duplicate_json_key
+    assert parsed[0].receipt.is_none()
+    assert parsed[0].malformed_reason.is_some()
+    assert parsed[0].receipt_id_hints == ["other", "r1"]
+    assert parsed[0].check_id_hint == "unit-tests"
+    assert parsed[0].extra_fields == ["unrecognized"]
+}
+
+test "receipt files reject invalid document roots, trailing content and invalid UTF-8" {
+    for bad in ["123", "null", "true", "", "\"value\"", "[] {}", "{} true", "[{},]"] {
+        assert parse_receipt_file_json(bad, 0u64).is_err()
+    }
+    let result = parse_receipt_file_document(b"{\"receipt_id\":\"\xff\"}", 0u64)
+    assert result.is_err()
+    if result is .Err(error) {
+        assert error.message.contains("valid UTF-8")
+    }
+}
+
+test "Markdown reports render Allow deterministically with default and custom titles" {
+    let report = evaluate_one(test_candidate(), test_receipt("passed"))
+    let rendered = render_gate_report_markdown(report, .None)
+    assert rendered == render_gate_report_markdown(report, .None)
+    assert rendered == render_gate_report_markdown(report, .Some(""))
+    assert rendered.starts_with("# Release Confidence Gate Report\n")
+    assert render_gate_report_markdown(report, .Some("Pull Request Gate")).starts_with("# Pull Request Gate\n")
+    assert rendered.contains("**Decision:** ALLOW")
+    assert rendered.contains("**CI Exit Code:** 0")
+    assert rendered.contains("**Project ID:** fictional-ledger")
+    assert rendered.contains("**Candidate Revision:** rev2")
+    assert rendered.contains("**Working Tree Clean:** true")
+    assert rendered.contains("**Source Origin:** test")
+    assert rendered.contains("**Schema Version:** 1")
+    assert rendered.contains("**Report Hash:** ${report.report_hash_hex}")
+    assert rendered.contains("| unit-tests | test | rev2 | rev2 | passed | test-runner | PASS | 1/1/0 | AllRequiredChecksPassed |")
+    assert rendered.contains("| AllRequiredChecksPassed | ALLOW |")
+    assert !rendered.contains("## Rejected Receipts")
+    assert rendered.contains("## Next Action")
+    assert rendered.contains("## Uncertainty & Non-Attestation Caveats")
+    for note in report.uncertainty {
+        assert rendered.contains(note)
+    }
+    assert rendered.contains("Local format and revision check only; no cryptographic attestation or signing.")
+    assert rendered.contains("Blood is early pre-alpha.")
+}
+
+test "Markdown reports show stale divergence and escape inline values and table cells" {
+    let candidate = test_candidate()
+    let stale = test_receipt("passed")
+    candidate.required_checks[0].check_id = "unit|tests\r\n`continued`"
+    stale.check_id = candidate.required_checks[0].check_id.clone()
+    stale.revision = "rev1"
+    let report = evaluate_one(candidate, stale)
+    let rendered = render_gate_report_markdown(report, .Some("Stale\r\nreport"))
+    assert rendered.starts_with("# Stale  report\n")
+    assert rendered.contains("**Decision:** HOLD")
+    assert rendered.contains("**CI Exit Code:** 3")
+    assert rendered.contains("**Result:** ALLOW (naive latest)")
+    assert rendered.contains("**Diverges from Gate:** true")
+    assert rendered.contains(report.naive_baseline.explanation)
+    assert rendered.contains("| unit\\|tests  \\`continued\\` | test | rev2 | rev1 | passed | test-runner | STALE | 1/0/1 | WrongRevisionStale |")
+    assert rendered.contains("| WrongRevisionStale | r1 | unit\\|tests  \\`continued\\` | rev1 | passed |")
+}
+
+test "Markdown reports show Block reasons and rejected receipts" {
+    let stale = test_receipt("passed")
+    stale.receipt_id = "stale"
+    stale.revision = "rev1"
+    let report = evaluate_gate_clean(test_candidate(), [test_receipt("failed"), stale.clone()])
+    let rendered = render_gate_report_markdown(report, .None)
+    assert rendered.contains("**Decision:** BLOCK")
+    assert rendered.contains("**CI Exit Code:** 1")
+    assert rendered.contains("| unit-tests | test | rev2 | rev2 | failed | test-runner | FAIL | 2/1/1 | CheckFailed |")
+    assert rendered.contains("## Rejected Receipts")
+    assert rendered.contains("| WrongRevisionStale | stale | unit-tests | rev1 | passed |")
+    assert rendered.contains("| CheckFailed | BLOCK | unit-tests | r1 |")
+}
+
+test "no_raw_producer_summary_or_status_passthrough" {
+    let summary_canary = "CANARY_RAW_SUMMARY_OVERRIDE_ALLOW"
+    let origin_canary = "CANARY_RAW_ORIGIN"
+    let artifact_canary = "CANARY_RAW_ARTIFACT"
+    let status_canary = "CANARY_UNLISTED_STATUS"
+
+    let candidate = test_candidate()
+    let pass_rcpt = test_receipt("passed")
+    pass_rcpt.summary = summary_canary.clone()
+    pass_rcpt.origin = origin_canary.clone()
+    pass_rcpt.artifact_ref = artifact_canary.clone()
+
+    let fail_rcpt = test_receipt("failed")
+    fail_rcpt.summary = summary_canary.clone()
+    fail_rcpt.origin = origin_canary.clone()
+    fail_rcpt.artifact_ref = artifact_canary.clone()
+
+    let stale_rcpt = test_receipt("passed")
+    stale_rcpt.revision = "rev1"
+    stale_rcpt.summary = summary_canary.clone()
+    stale_rcpt.origin = origin_canary.clone()
+    stale_rcpt.artifact_ref = artifact_canary.clone()
+
+    let unlisted_rcpt = test_receipt(status_canary)
+    unlisted_rcpt.summary = summary_canary.clone()
+    unlisted_rcpt.origin = origin_canary.clone()
+    unlisted_rcpt.artifact_ref = artifact_canary.clone()
+
+    let policy_rcpt = test_receipt("passed")
+    policy_rcpt.producer = "unlisted-producer"
+    policy_rcpt.summary = summary_canary.clone()
+    policy_rcpt.origin = origin_canary.clone()
+    policy_rcpt.artifact_ref = artifact_canary.clone()
+
+    let schema_rcpt = test_receipt("passed")
+    schema_rcpt.schema_version = 2u64
+    schema_rcpt.summary = summary_canary.clone()
+    schema_rcpt.origin = origin_canary.clone()
+    schema_rcpt.artifact_ref = artifact_canary.clone()
+
+    let cases: Vec<EvidenceReceipt> = [
+        pass_rcpt,
+        fail_rcpt,
+        stale_rcpt,
+        unlisted_rcpt,
+        policy_rcpt,
+        schema_rcpt,
+    ]
+    let expected_reasons: Vec<GateReasonCode> = [
+        .AllRequiredChecksPassed,
+        .CheckFailed,
+        .WrongRevisionStale,
+        .InterruptedOrUnknownStatus,
+        .ProducerNotAllowed,
+        .UnsupportedSchemaVersion,
+    ]
+
+    let canaries: Vec<str> = [summary_canary, origin_canary, artifact_canary, status_canary]
+    for i in 0..cases.len() {
+        let report = evaluate_one(candidate, cases[i])
+        let json = serialize_gate_report_json(report)
+        let md = render_gate_report_markdown(report, .None)
+        for canary in canaries {
+            assert !json.contains(canary)
+            assert !md.contains(canary)
+        }
+        let obs = report.check_observations[0]
+        assert obs.primary_reason == expected_reasons[i]
+        assert obs.matched_receipts == 1u64
+        if i == 0 {
+            assert obs.eligible_receipts == 1u64
+            assert obs.rejected_receipts == 0u64
+            assert obs.observed_status == "passed"
+            assert obs.evidence_note == "1 eligible passing receipt matched candidate revision (1 receipt(s))."
+        } else if i == 1 {
+            assert obs.eligible_receipts == 1u64
+            assert obs.rejected_receipts == 0u64
+            assert obs.observed_status == "failed"
+            assert obs.evidence_note == "Required check failed (1 receipt(s), 1 eligible, 0 rejected)."
+        } else if i == 2 {
+            assert obs.eligible_receipts == 0u64
+            assert obs.rejected_receipts == 1u64
+            assert obs.observed_status == "passed"
+            assert obs.evidence_note == "Stale or wrong-revision evidence (1 receipt(s), 0 eligible)."
+        } else if i == 3 {
+            assert obs.eligible_receipts == 0u64
+            assert obs.rejected_receipts == 1u64
+            assert obs.observed_status == "unlisted"
+            assert report.rejected_receipts[0].status == "unlisted"
+            assert obs.evidence_note == "Unknown or interrupted evidence (1 receipt(s), 0 eligible)."
+        } else {
+            assert obs.eligible_receipts == 0u64
+            assert obs.rejected_receipts == 1u64
+            assert obs.evidence_note == "Receipt rejected by policy (1 receipt(s), 0 eligible)."
+        }
+    }
+}
+
+test "malformed nested duplicate keys never leak and malformed priority stays consistent" {
+    let candidate_json = std.json.encode(test_candidate())
+    let base_receipt = test_receipt("passed")
+    let fields: Vec<str> = ["summary", "origin", "artifact_ref", "status"]
+    for field in fields {
+        let marker = "PrivateMarker"
+        let bad_obj = "{\"$marker\":0,\"$marker\":1}"
+        let r_json = "{\"schema_version\":1,\"receipt_id\":\"r1\",\"check_id\":\"unit-tests\",\"kind\":\"test\",\"project_id\":\"fictional-ledger\",\"revision\":\"rev2\",\"working_tree_clean\":true,\"producer\":\"test-runner\",\"source_origin\":\"test\",\"recorded_at_utc\":\"2026-12-27T00:00:00Z\""
+        if field == "summary" {
+            r_json = "$r_json,\"status\":\"passed\",\"origin\":\"ok\",\"artifact_ref\":\"a.txt\",\"summary\":$bad_obj}"
+        } else if field == "origin" {
+            r_json = "$r_json,\"status\":\"passed\",\"summary\":\"ok\",\"artifact_ref\":\"a.txt\",\"origin\":$bad_obj}"
+        } else if field == "artifact_ref" {
+            r_json = "$r_json,\"status\":\"passed\",\"summary\":\"ok\",\"origin\":\"ok\",\"artifact_ref\":$bad_obj}"
+        } else {
+            r_json = "$r_json,\"summary\":\"ok\",\"origin\":\"ok\",\"artifact_ref\":\"a.txt\",\"status\":$bad_obj}"
+        }
+        let rep = evaluate_gate_json(candidate_json, "[$r_json]").value()?
+        assert_decision(rep, .Hold, .MalformedReceipt)
+        let out_json = serialize_gate_report_json(rep)
+        let out_md = render_gate_report_markdown(rep, .None)
+        assert !out_json.contains(marker)
+        assert !out_md.contains(marker)
+        assert rep.check_observations[0].verdict == "REJECTED"
+        assert rep.check_observations[0].primary_reason == .MalformedReceipt
+    }
+
+    // Invalid timestamp combined with duplicate receipt_id still selects MalformedReceipt
+    let bad_ts = base_receipt.clone()
+    bad_ts.recorded_at_utc = "not-a-timestamp"
+    let rep_ts = evaluate_gate_clean(test_candidate(), [bad_ts, base_receipt])
+    assert_decision(rep_ts, .Hold, .MalformedReceipt)
+    assert has_reason(rep_ts, .DuplicateReceiptId)
+    assert rep_ts.check_observations[0].verdict == "REJECTED"
+    assert rep_ts.check_observations[0].primary_reason == .MalformedReceipt
+}
+
+test "bundle and observation priorities agree for malformed duplicate receipts" {
+    let candidate = test_candidate()
+    let base = test_receipt("passed")
+
+    let bad_ts = base.clone()
+    bad_ts.recorded_at_utc = "not-a-timestamp"
+    let ts_batches: Vec<Vec<EvidenceReceipt>> = [
+        [bad_ts.clone(), base.clone()],
+        [base.clone(), bad_ts],
+    ]
+    for batch in ts_batches {
+        let rep = evaluate_gate_clean(candidate, batch)
+        assert_decision(rep, .Hold, .MalformedReceipt)
+        assert has_reason(rep, .DuplicateReceiptId)
+        assert primary_gate_reason(rep).code == .MalformedReceipt
+        assert rep.next_action.contains("schema version 1")
+        assert rep.check_observations[0].verdict == "REJECTED"
+        assert rep.check_observations[0].primary_reason == .MalformedReceipt
+    }
+
+    let empty_origin = base.clone()
+    empty_origin.origin = ""
+    let origin_batches: Vec<Vec<EvidenceReceipt>> = [
+        [empty_origin.clone(), base.clone()],
+        [base.clone(), empty_origin],
+    ]
+    for batch in origin_batches {
+        let rep = evaluate_gate_clean(candidate, batch)
+        assert_decision(rep, .Hold, .MalformedReceipt)
+        assert has_reason(rep, .DuplicateReceiptId)
+        assert primary_gate_reason(rep).code == .MalformedReceipt
+        assert rep.next_action.contains("schema version 1")
+        assert rep.check_observations[0].verdict == "REJECTED"
+        assert rep.check_observations[0].primary_reason == .MalformedReceipt
+    }
+
+    let bad_kind = base.clone()
+    bad_kind.check_id = "optional-check"
+    bad_kind.kind = "bogus"
+    let kind_batches: Vec<Vec<EvidenceReceipt>> = [
+        [bad_kind.clone(), base.clone()],
+        [base.clone(), bad_kind],
+    ]
+    for batch in kind_batches {
+        let rep = evaluate_gate_clean(candidate, batch)
+        assert_decision(rep, .Hold, .MalformedReceipt)
+        assert has_reason(rep, .DuplicateReceiptId)
+        assert primary_gate_reason(rep).code == .MalformedReceipt
+        assert rep.next_action.contains("schema version 1")
+        assert rep.check_observations[0].verdict == "REJECTED"
+        assert rep.check_observations[0].primary_reason == .MalformedReceipt
+    }
+
+    // Malformed receipt with no check_id duplicating passing r1 agrees across bundle and observation
+    let candidate_json = std.json.encode(candidate)
+    let base_json = std.json.encode(base)
+    let mal_no_check = "{\"receipt_id\":\"r1\",\"dup\":1,\"dup\":2}"
+    let raw_batches: Vec<str> = [
+        "[$mal_no_check,$base_json]",
+        "[$base_json,$mal_no_check]",
+    ]
+    for raw in raw_batches {
+        let rep = evaluate_gate_json(candidate_json, raw).value()?
+        assert_decision(rep, .Hold, .MalformedReceipt)
+        assert has_reason(rep, .DuplicateReceiptId)
+        assert primary_gate_reason(rep).code == .MalformedReceipt
+        assert rep.next_action.contains("schema version 1")
+        assert rep.check_observations[0].verdict == "REJECTED"
+        assert rep.check_observations[0].primary_reason == .MalformedReceipt
+    }
+
+    // Distinct-ID malformed optional receipt leaves required check PASS while bundle holds MalformedReceipt
+    let other_bad_kind = base.clone()
+    other_bad_kind.receipt_id = "r2"
+    other_bad_kind.check_id = "optional-check"
+    other_bad_kind.kind = "bogus"
+    let rep_distinct = evaluate_gate_clean(candidate, [base.clone(), other_bad_kind])
+    assert_decision(rep_distinct, .Hold, .MalformedReceipt)
+    assert primary_gate_reason(rep_distinct).code == .MalformedReceipt
+    assert rep_distinct.check_observations[0].verdict == "PASS"
+    assert rep_distinct.check_observations[0].primary_reason == .AllRequiredChecksPassed
+
+    // Mixed Case A: passing r1 + optional invalid-kind duplicate r1 with stale revision (both orders)
+    let bad_kind_stale = base.clone()
+    bad_kind_stale.check_id = "optional-check"
+    bad_kind_stale.kind = "bogus"
+    bad_kind_stale.revision = "rev1"
+    let stale_dup_batches: Vec<Vec<EvidenceReceipt>> = [
+        [base.clone(), bad_kind_stale.clone()],
+        [bad_kind_stale, base.clone()],
+    ]
+    for batch in stale_dup_batches {
+        let rep = evaluate_gate_clean(candidate, batch)
+        assert_decision(rep, .Hold, .WrongRevisionStale)
+        assert primary_gate_reason(rep).code == .WrongRevisionStale
+        assert rep.check_observations[0].verdict == "STALE"
+        assert rep.check_observations[0].primary_reason == .WrongRevisionStale
+    }
+
+    // Mixed Case B: unknown r1 + passing r2 + optional invalid-kind duplicate r1 (three orders)
+    let unknown_r1 = base.clone()
+    unknown_r1.status = "unknown"
+    let pass_r2 = base.clone()
+    pass_r2.receipt_id = "r2"
+    let bad_kind_r1 = base.clone()
+    bad_kind_r1.check_id = "optional-check"
+    bad_kind_r1.kind = "bogus"
+    let mixed_b_batches: Vec<Vec<EvidenceReceipt>> = [
+        [unknown_r1.clone(), pass_r2.clone(), bad_kind_r1.clone()],
+        [bad_kind_r1.clone(), pass_r2.clone(), unknown_r1.clone()],
+        [pass_r2.clone(), unknown_r1, bad_kind_r1],
+    ]
+    for batch in mixed_b_batches {
+        let rep = evaluate_gate_clean(candidate, batch)
+        assert_decision(rep, .Hold, .MalformedReceipt)
+        assert primary_gate_reason(rep).code == .MalformedReceipt
+        assert rep.next_action.contains("schema version 1")
+        assert rep.observed_facts.checks_passed == 0
+        assert rep.check_observations[0].verdict == "REJECTED"
+        assert rep.check_observations[0].primary_reason == .MalformedReceipt
+    }
+
+    // Mixed Case C: unknown r2 + wrong_source r1 on same required check (both orders)
+    let unknown_r2 = base.clone()
+    unknown_r2.receipt_id = "r2"
+    unknown_r2.status = "unknown"
+    let wrong_src_r1 = base.clone()
+    wrong_src_r1.source_origin = "other-origin"
+    let mixed_c_batches: Vec<Vec<EvidenceReceipt>> = [
+        [unknown_r2.clone(), wrong_src_r1.clone()],
+        [wrong_src_r1, unknown_r2],
+    ]
+    for batch in mixed_c_batches {
+        let rep = evaluate_gate_clean(candidate, batch)
+        assert_decision(rep, .Hold, .WrongProjectOrSource)
+        assert primary_gate_reason(rep).code == .WrongProjectOrSource
+        assert rep.check_observations[0].verdict == "REJECTED"
+        assert rep.check_observations[0].primary_reason == .WrongProjectOrSource
+    }
+
+    // UnsupportedSchemaVersion behavior remains unchanged alongside DuplicateReceiptId
+    let bad_schema = base.clone()
+    bad_schema.schema_version = 2
+    let rep_schema = evaluate_gate_clean(candidate, [bad_schema, base])
+    assert_decision(rep_schema, .Hold, .UnsupportedSchemaVersion)
+    assert has_reason(rep_schema, .DuplicateReceiptId)
+    assert primary_gate_reason(rep_schema).code == .DuplicateReceiptId
+    assert rep_schema.check_observations[0].primary_reason == .DuplicateReceiptId
+
+    // Built-in edge_duplicate_unknown bundle case retains DuplicateReceiptId
+    let bundle = builtin_demo_bundle()
+    let edge = bundle.cases[4]
+    assert edge.case_id == "edge_duplicate_unknown"
+    let rep_edge = evaluate_gate(edge.candidate, edge.receipts)
+    assert primary_gate_reason(rep_edge).code == .DuplicateReceiptId
+}
+
+fn permutations_of_4(items: Vec<EvidenceReceipt>) -> Vec<Vec<EvidenceReceipt>> {
+    let out: Vec<Vec<EvidenceReceipt>> = []
+    for a in 0..4 {
+        for b in 0..4 {
+            if b == a { continue }
+            for c in 0..4 {
+                if c == a || c == b { continue }
+                for d in 0..4 {
+                    if d == a || d == b || d == c { continue }
+                    out.push([items[a].clone(), items[b].clone(), items[c].clone(), items[d].clone()])
+                }
+            }
+        }
+    }
+    move out
+}
+
+fn permutations_of_3(items: Vec<EvidenceReceipt>) -> Vec<Vec<EvidenceReceipt>> {
+    let out: Vec<Vec<EvidenceReceipt>> = []
+    for a in 0..3 {
+        for b in 0..3 {
+            if b == a { continue }
+            for c in 0..3 {
+                if c == a || c == b { continue }
+                out.push([items[a].clone(), items[b].clone(), items[c].clone()])
+            }
+        }
+    }
+    move out
+}
+
+test "multiple eligible passes and equal-priority holds agree across all permutations" {
+    let candidate = test_candidate()
+    let base = test_receipt("passed")
+
+    // LOW 1: unknown(r1) + pass(r2) + pass(r3) + optional invalid-kind duplicate(r1) (24 perms)
+    let unknown_r1 = base.clone()
+    unknown_r1.status = "unknown"
+    let pass_r2 = base.clone()
+    pass_r2.receipt_id = "r2"
+    let pass_r3 = base.clone()
+    pass_r3.receipt_id = "r3"
+    let bad_kind_r1 = base.clone()
+    bad_kind_r1.check_id = "optional-check"
+    bad_kind_r1.kind = "bogus"
+
+    let mal_perms = permutations_of_4([unknown_r1.clone(), pass_r2.clone(), pass_r3.clone(), bad_kind_r1.clone()])
+    assert mal_perms.len() == 24
+    for batch in mal_perms {
+        let rep = evaluate_gate_clean(candidate, batch)
+        assert_decision(rep, .Hold, .MalformedReceipt)
+        assert rep.observed_facts.checks_passed == 0
+        assert primary_gate_reason(rep).code == .MalformedReceipt
+        assert rep.next_action.contains("schema version 1")
+        assert rep.check_observations[0].verdict == "REJECTED"
+        assert rep.check_observations[0].primary_reason == .MalformedReceipt
+    }
+
+    // LOW 1 stale variant: same 4 receipts with bad_kind_r1 on rev1 (24 perms)
+    let bad_kind_stale_r1 = bad_kind_r1
+    bad_kind_stale_r1.revision = "rev1"
+    let stale_perms = permutations_of_4([unknown_r1.clone(), pass_r2, pass_r3, bad_kind_stale_r1])
+    assert stale_perms.len() == 24
+    for batch in stale_perms {
+        let rep = evaluate_gate_clean(candidate, batch)
+        assert_decision(rep, .Hold, .WrongRevisionStale)
+        assert rep.observed_facts.checks_passed == 0
+        assert primary_gate_reason(rep).code == .WrongRevisionStale
+        assert rep.check_observations[0].verdict == "STALE"
+        assert rep.check_observations[0].primary_reason == .WrongRevisionStale
+    }
+
+    // LOW 2: wrong_source(r2) + pass(r1) + unknown(r1) (6 perms, equal priority tie-break)
+    let wrong_src_r2 = base.clone()
+    wrong_src_r2.receipt_id = "r2"
+    wrong_src_r2.source_origin = "other-origin"
+    let eq_perms = permutations_of_3([wrong_src_r2, base, unknown_r1])
+    assert eq_perms.len() == 6
+    let wrong_src_first = 0u64
+    let dup_first = 0u64
+    for batch in eq_perms {
+        let first_is_r2 = match batch[0].receipt_id {
+            "r2" => true,
+            _ => false,
+        }
+        let rep = evaluate_gate_clean(candidate, batch)
+        assert_decision(rep, .Hold, .WrongProjectOrSource)
+        assert rep.observed_facts.checks_passed == 0
+        let expected = primary_gate_reason(rep).code
+        assert rep.check_observations[0].primary_reason == expected
+        if first_is_r2 {
+            wrong_src_first += 1
+            assert expected == .WrongProjectOrSource
+            assert rep.check_observations[0].verdict == "REJECTED"
+        } else {
+            dup_first += 1
+            assert expected == .DuplicateReceiptId
+            assert rep.check_observations[0].verdict == "DUPLICATE"
+        }
+    }
+    assert wrong_src_first == 2
+    assert dup_first == 4
+}

@@ -1,0 +1,261 @@
+namespace chaos.gate
+
+priv fn invalid_json(expected: str, offset: u64) -> std.json.Bad {
+    std.json.Bad { at: offset, expected: expected.clone(), found: .Other }
+}
+
+priv fn parse_error(error: std.json.Bad) -> ParseError {
+    let message = if error.field is .Some(field) {
+        "field ${std.json.encode(field)}: expected ${error.expected}, found ${std.text.show(error.found)}"
+    } else {
+        "expected ${error.expected}, found ${std.text.show(error.found)}"
+    }
+    ParseError { message, offset: error.at }
+}
+
+priv fn validate_document(text: [u8]) fails { std.json.Bad } {
+    if !std.bytes.is_valid_utf8(text) { fail invalid_json("valid UTF-8", 0) }
+    let stream = std.json.Cursor.new(text)
+    if stream.next_doc()?.is_none() {
+        fail std.json.Bad { at: stream.offset(), expected: "a JSON document", found: .End }
+    }
+    if !stream.at_end() { fail invalid_json("end of JSON document", stream.offset()) }
+}
+
+priv fn field_name(raw: [u8]) -> str fails { std.json.Bad } {
+    let unquoted = std.text.from_utf8_lossy(raw)
+    std.json.decode<str>("\"${unquoted}\"")?
+}
+
+priv fn object_duplicate(cursor: std.json.Cursor, delegated: Option<str>) -> Option<str> fails { std.json.Bad } {
+    if cursor.kind()? != .Object { fail invalid_json("a JSON object", cursor.offset()) }
+    let object = cursor
+    let seen: Vec<str> = []
+    while object.next_field()? is .Some(field) {
+        let name = field_name(field.key_raw)?
+        if (seen.any { key => key == name }) { return .Some(move name) }
+        if delegated != .Some(name.clone()) {
+            if nested_duplicate(field.value)? is .Some(key) { return .Some(move key) }
+        }
+        seen.push(move name)
+    }
+    .None
+}
+
+priv fn nested_duplicate(cursor: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if cursor.kind()? == .Object { return object_duplicate(cursor, .None)? }
+    if cursor.kind()? == .Array {
+        let array = cursor
+        while array.next_elem()? is .Some(value) {
+            if nested_duplicate(value)? is .Some(key) { return .Some(move key) }
+        }
+    }
+    .None
+}
+
+priv fn require_unique_object(cursor: std.json.Cursor, delegated: Option<str>) fails { std.json.Bad } {
+    if object_duplicate(cursor, delegated)? is .Some(key) {
+        fail invalid_json("unique object keys (duplicate JSON key ${std.json.encode(key)})", 0)
+    }
+}
+
+priv fn candidate_field(name: str) -> bool {
+    match name {
+        "schema_version" | "project_id" | "candidate_revision" | "working_tree_clean" |
+        "source_origin" | "required_checks" => true,
+        _ => false,
+    }
+}
+
+priv fn required_check_field(name: str) -> bool {
+    match name {
+        "check_id" | "kind" | "allowed_producers" => true,
+        _ => false,
+    }
+}
+
+priv fn require_known_keys(cursor: std.json.Cursor, is_check: bool) fails { std.json.Bad } {
+    if cursor.kind()? != .Object { fail invalid_json("a JSON object", cursor.offset()) }
+    let object = cursor
+    while object.next_field()? is .Some(field) {
+        let name = field_name(field.key_raw)?
+        let allowed = if is_check { required_check_field(name) } else { candidate_field(name) }
+        if !allowed {
+            fail invalid_json("only known schema v1 fields (unexpected field ${std.json.encode(name)})", field.value.offset())
+        }
+        if !is_check && name == "required_checks" && field.value.kind()? == .Array {
+            let checks = field.value
+            while checks.next_elem()? is .Some(check_val) {
+                require_known_keys(check_val, true)?
+            }
+        }
+    }
+}
+
+priv fn candidate_from_cursor(cursor: std.json.Cursor) -> CandidateSpec fails { std.json.Bad } {
+    require_unique_object(cursor, .None)?
+    require_known_keys(cursor, false)?
+    cursor.decode<CandidateSpec>()?
+}
+
+priv fn receipt_field(name: str) -> bool {
+    match name {
+        "schema_version" | "receipt_id" | "check_id" | "kind" | "status" | "project_id" |
+        "revision" | "working_tree_clean" | "producer" | "source_origin" | "origin" |
+        "recorded_at_utc" | "summary" | "artifact_ref" => true,
+        _ => false,
+    }
+}
+
+priv fn receipt_from_cursor(cursor: std.json.Cursor, index: u64) -> ParsedReceipt fails { std.json.Bad } {
+    let parsed = ParsedReceipt {
+        index, receipt: .None, malformed_reason: .None, extra_fields: [],
+        has_duplicate_json_key: false,
+    }
+    if cursor.kind()? != .Object {
+        parsed.malformed_reason = .Some("receipt must be a JSON object")
+        return move parsed
+    }
+    let object = cursor
+    let seen: Vec<str> = []
+    let duplicate: Option<str> = .None
+    while object.next_field()? is .Some(field) {
+        let name = field_name(field.key_raw)?
+        if duplicate.is_none() {
+            if (seen.any { key => key == name }) {
+                duplicate = .Some(name.clone())
+            } else {
+                duplicate = nested_duplicate(field.value)?
+            }
+        }
+        seen.push(name.clone())
+        if !receipt_field(name) {
+            parsed.extra_fields.push(name.clone())
+        } else if name == "receipt_id" || name == "check_id" {
+            if field.value.kind()? != .Str { continue }
+            let value = field.value.as_str()?
+            if value.is_empty() { continue }
+            if name == "receipt_id" {
+                if !(parsed.receipt_id_hints.any { id => id == value }) {
+                    parsed.receipt_id_hints.push(move value)
+                }
+            } else if parsed.check_id_hint.is_empty() {
+                parsed.check_id_hint = move value
+            }
+        }
+    }
+    if duplicate is .Some(_) {
+        parsed.has_duplicate_json_key = true
+        parsed.malformed_reason = .Some("duplicate JSON key")
+        return move parsed
+    }
+    try {
+        parsed.receipt = .Some(cursor.decode<EvidenceReceipt>()?)
+        parsed.receipt_id_hints = []
+        parsed.check_id_hint = ""
+    } catch {
+        error => { parsed.malformed_reason = .Some(parse_error(error).message) },
+    }
+    move parsed
+}
+
+priv fn parse_receipts_from_cursor_offset(cursor: std.json.Cursor, index_offset: u64) -> Vec<ParsedReceipt> fails { std.json.Bad } {
+    if cursor.kind()? != .Array { fail invalid_json("an array of receipts", cursor.offset()) }
+    let array = cursor
+    let receipts: Vec<ParsedReceipt> = []
+    while array.next_elem()? is .Some(value) {
+        if receipts.len() > std.u64.MAX - index_offset {
+            fail invalid_json("a receipt index within the unsigned 64-bit range", value.offset())
+        }
+        receipts.push(receipt_from_cursor(value, index_offset + receipts.len())?)
+    }
+    move receipts
+}
+
+priv fn case_from_cursor(cursor: std.json.Cursor) -> DemoCase fails { std.json.Bad } {
+    require_unique_object(cursor, .Some("receipts"))?
+    DemoCase {
+        case_id: cursor.field("case_id")?.as_str()?,
+        title: cursor.field("title")?.as_str()?,
+        description: cursor.field("description")?.as_str()?,
+        origin_label: cursor.field("origin_label")?.as_str()?,
+        expected_decision: cursor.field("expected_decision")?.decode<GateDecision>()?,
+        expected_exit_code: cursor.field("expected_exit_code")?.decode<u8>()?,
+        candidate: candidate_from_cursor(cursor.field("candidate")?)?,
+        receipts: parse_receipts_from_cursor_offset(cursor.field("receipts")?, 0u64)?,
+    }
+}
+
+priv fn bundle_from_cursor(cursor: std.json.Cursor) -> DemoBundle fails { std.json.Bad } {
+    require_unique_object(cursor, .Some("cases"))?
+    let schema_version = cursor.field("schema_version")?.as_u64()?
+    if schema_version != contract_version() {
+        fail invalid_json("demo bundle schema_version 1", 0)
+    }
+    let array = cursor.field("cases")?
+    if array.kind()? != .Array { fail invalid_json("an array of demo cases", array.offset()) }
+    let cases: Vec<DemoCase> = []
+    let seen_case_ids: Vec<str> = []
+    while array.next_elem()? is .Some(value) {
+        let entry = case_from_cursor(value)?
+        if entry.case_id.is_empty() {
+            fail invalid_json("a nonempty case_id", 0)
+        }
+        if (seen_case_ids.any { id => id == entry.case_id }) {
+            fail invalid_json("unique case_id values (duplicate ${std.json.encode(entry.case_id)})", 0)
+        }
+        seen_case_ids.push(entry.case_id.clone())
+        cases.push(move entry)
+    }
+    if cases.is_empty() {
+        fail invalid_json("at least one demo case in cases", 0)
+    }
+    DemoBundle {
+        schema_version,
+        bundle_title: cursor.field("bundle_title")?.as_str()?,
+        source_origin: cursor.field("source_origin")?.as_str()?,
+        disclaimer: cursor.field("disclaimer")?.as_str()?,
+        cases: move cases,
+    }
+}
+
+pub fn parse_candidate_json(text: str) -> Result<CandidateSpec, ParseError> {
+    try {
+        validate_document(text)?
+        .Ok(candidate_from_cursor(std.json.Cursor.new(text))?)
+    }
+    catch { error => .Err(parse_error(error)) }
+}
+
+pub fn parse_receipts_json(text: str) -> Result<Vec<ParsedReceipt>, ParseError> {
+    try {
+        validate_document(text)?
+        .Ok(parse_receipts_from_cursor_offset(std.json.Cursor.new(text), 0u64)?)
+    }
+    catch { error => .Err(parse_error(error)) }
+}
+
+pub fn parse_receipt_file_json(text: str, index_offset: u64) -> Result<Vec<ParsedReceipt>, ParseError> {
+    parse_receipt_file_document(text, index_offset)
+}
+
+priv fn parse_receipt_file_document(text: [u8], index_offset: u64) -> Result<Vec<ParsedReceipt>, ParseError> {
+    try {
+        validate_document(text)?
+        let cursor = std.json.Cursor.new(text)
+        match cursor.kind()? {
+            .Object => .Ok([receipt_from_cursor(cursor, index_offset)?]),
+            .Array => .Ok(parse_receipts_from_cursor_offset(cursor, index_offset)?),
+            _ => fail invalid_json("a receipt object or array of receipts", cursor.offset()),
+        }
+    }
+    catch { error => .Err(parse_error(error)) }
+}
+
+pub fn parse_demo_bundle_json(text: str) -> Result<DemoBundle, ParseError> {
+    try {
+        validate_document(text)?
+        .Ok(bundle_from_cursor(std.json.Cursor.new(text))?)
+    }
+    catch { error => .Err(parse_error(error)) }
+}

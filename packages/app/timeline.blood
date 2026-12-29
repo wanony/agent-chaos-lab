@@ -1,0 +1,255 @@
+namespace chaos.app
+
+priv fn lane_center_y(lane_idx: u64) -> f32 {
+    // 4 lanes of 30 pt height with 2 pt gap -> centers at 15, 47, 79, 111.
+    15.0 + lane_idx.to_f32() * 32.0
+}
+
+pub fn paint_timeline_rails(mut c: ui.canvas.Ctx, s: AppState, track_w: f32, track_h: f32) {
+    let rail_st = ui.canvas.StrokeStyle {
+        width: 1.0,
+        ink: border_hairline().with_alpha(0.75),
+        drift: .Still,
+    }
+    for lane in 0u64..4u64 {
+        let y = lane_center_y(lane)
+        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(track_w, y), rail_st)
+    }
+
+    let count = s.trace.events.len()
+    if count == 0 { return }
+    let col_w = (track_w - 0.5) / count.to_f32()
+
+    let grid_st = ui.canvas.StrokeStyle {
+        width: 1.0,
+        ink: border_hairline().with_alpha(0.28),
+        drift: .Still,
+    }
+
+    for i in 0..count {
+        let cx = (i.to_f32() + 0.5) * col_w
+        c.line(ui.canvas.Pt.new(cx, 3.0), ui.canvas.Pt.new(cx, track_h - 3.0), grid_st)
+
+        let ev = s.trace.events[i]
+        let from_lane = actor_lane_index(ev.actor)
+        let to_lane = actor_lane_index(ev.target)
+        if from_lane != to_lane {
+            let y0 = lane_center_y(from_lane)
+            let y1 = lane_center_y(to_lane)
+            let tone = event_tone(ev.kind, ev.decision)
+            let alpha = if i <= s.step { 0.46 } else { 0.14 }
+            c.line(
+                ui.canvas.Pt.new(cx, y0),
+                ui.canvas.Pt.new(cx, y1),
+                ui.canvas.StrokeStyle {
+                    width: 1.3,
+                    ink: tone.fg.with_alpha(alpha),
+                    drift: .Still,
+                },
+            )
+        }
+    }
+
+    let clamped_step = std.num.min(s.step, count - 1)
+    let cursor_x = (clamped_step.to_f32() + 0.5) * col_w
+    c.line(
+        ui.canvas.Pt.new(cursor_x, 1.0),
+        ui.canvas.Pt.new(cursor_x, track_h - 1.0),
+        ui.canvas.StrokeStyle {
+            width: 6.0,
+            ink: accent_warm().with_alpha(0.16),
+            drift: .Still,
+        },
+    )
+    c.line(
+        ui.canvas.Pt.new(cursor_x, 1.0),
+        ui.canvas.Pt.new(cursor_x, track_h - 1.0),
+        ui.canvas.StrokeStyle {
+            width: 1.75,
+            ink: accent_warm().with_alpha(0.95),
+            drift: .Still,
+        },
+    )
+}
+
+priv fn draw_marker_legend_chip(mut v: ui.View<Msg>, key_prefix: str, glyph: str, label: str, tone: ToneColors) {
+    let chip_st = v.style(ui.Style {
+        bg: .Some(tone.bg),
+        border: .Some(tone.border),
+        border_w: 1.0,
+        radius: 3.5,
+        pad: ui.Insets.xy(4.0, 1.0),
+        color: .Some(tone.fg),
+        font: ui.Font.sized(8.5, ui.FACE_TABULAR_MONO),
+    })
+    let lbl_st = v.style(text_style(ink_secondary(), 9.5, ui.FACE_REGULAR))
+    v.row("${key_prefix}_row", ui.Box { w: .Hug, h: .Hug, gap: 3.5, align: .Center }) { mut v =>
+        v.text("${key_prefix}_g", glyph, chip_st)
+        v.text("${key_prefix}_l", label, lbl_st)
+    }
+}
+
+pub fn draw_timeline_panel(s: AppState, mut v: ui.View<Msg>) {
+    let panel_st = v.style(panel_style(ui.Insets.xy(14.0, 10.0)))
+    let hdr_st = v.style(text_style(ink_primary(), 11.0, ui.FACE_SEMIBOLD))
+    let sub_st = v.style(text_style(ink_muted(), 10.0, ui.FACE_REGULAR))
+    let ruler_muted_st = v.style(tabular_style(ink_muted(), 9.5))
+    let ruler_cur_st = v.style(tabular_style(accent_warm(), 9.5))
+    let lane_hdr_st = v.style(text_style(ink_muted(), 9.0, ui.FACE_SEMIBOLD))
+
+    let count = s.trace.events.len()
+    let max_tick = if count == 0 { 0u64 } else { s.trace.events[count - 1].tick_ms }
+    let cur_idx = if count == 0 { 0u64 } else { std.num.min(s.step, count - 1) }
+    let cur_tick = if count == 0 { 0u64 } else { s.trace.events[cur_idx].tick_ms }
+    let active_actor: Option<chaos.sim.ActorId> = if count == 0 {
+        .None
+    } else {
+        .Some(s.trace.events[cur_idx].actor)
+    }
+
+    let track_w: f32 = 762.0
+    let track_h: f32 = 128.0
+    let col_w: f32 = if count == 0 { track_w } else { (track_w - 0.5) / count.to_f32() }
+    let marker_w: f32 = std.num.clamp(col_w - 4.0, 14.0, 22.0)
+
+    let actors: Vec<chaos.sim.ActorId> = [
+        .Orchestrator,
+        .WorkerAlpha,
+        .WorkerBeta,
+        .ReviewerGate,
+    ]
+
+    v.col("timeline_panel", ui.Box { w: .Fill, h: .Fixed { pt: 194.0 }, gap: 4.5, style: panel_st }) { mut v =>
+        v.row("tl_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("tl_title", "SWIMLANE TIMELINE", hdr_st)
+            v.text("tl_sub", "click any event marker to scrub & inspect", sub_st)
+            v.space()
+            v.row("tl_legend", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                draw_marker_legend_chip(mut v, "ml_disp", "D", "Dispatch", tone_warm())
+                draw_marker_legend_chip(mut v, "ml_flt", "!", "Fault", tone_fault())
+                draw_marker_legend_chip(mut v, "ml_rty", "R", "Retry", tone_amber())
+                draw_marker_legend_chip(mut v, "ml_ver", "V", "Verify", tone_warm())
+                draw_marker_legend_chip(mut v, "ml_cmt", "C", "Commit", tone_mint())
+            }
+        }
+
+        v.row("tl_ruler_row", ui.Box { w: .Fixed { pt: 876.0 }, h: .Fixed { pt: 15.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            v.row("tl_actor_hdr", ui.Box { w: .Fixed { pt: 106.0 }, h: .Fill, align: .Center }) { mut v =>
+                v.text("tl_actor_lbl", "ACTOR LANE", lane_hdr_st)
+            }
+            v.row("tl_ticks", ui.Box {
+                w: .Fixed { pt: track_w },
+                h: .Fill,
+                align: .Center,
+                justify: .SpaceBetween,
+            }) { mut v =>
+                v.text("tl_t0", "0 ms", ruler_muted_st)
+                v.text("tl_tcur", "step ${cur_idx + 1}/${count} · T+${pad4(cur_tick)} ms", ruler_cur_st)
+                v.text("tl_tend", "${max_tick} ms", ruler_muted_st)
+            }
+        }
+
+        v.row("tl_body", ui.Box { w: .Fixed { pt: 876.0 }, h: .Fixed { pt: track_h }, gap: 8.0 }) { mut v =>
+            v.col("tl_labels", ui.Box { w: .Fixed { pt: 106.0 }, h: .Fixed { pt: track_h }, gap: 2.0 }) { mut v =>
+                for lane_i in 0..actors.len() {
+                    let lane_actor = actors[lane_i]
+                    let is_cur = active_actor == .Some(lane_actor)
+                    let lbl_col = if is_cur { accent_warm() } else { ink_secondary() }
+                    let lbl_face = if is_cur { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }
+                    let lbl_bg = if is_cur { tint_warm() } else { bg_track() }
+                    let lbl_bdr = if is_cur { border_warm() } else { border_hairline() }
+                    let lane_box_st = v.style(ui.Style {
+                        bg: .Some(lbl_bg),
+                        border: .Some(lbl_bdr),
+                        border_w: 1.0,
+                        radius: 4.0,
+                        pad: ui.Insets.xy(7.0, 0.0),
+                    })
+                    let lane_txt_st = v.style(text_style(lbl_col, 10.0, lbl_face))
+                    v.row_at("tl_lane_lbl", lane_i, ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: 30.0 },
+                        align: .Center,
+                        style: lane_box_st,
+                    }) { mut v =>
+                        v.text("lbl", actor_name(lane_actor), lane_txt_st)
+                    }
+                }
+            }
+
+            v.stack("tl_track_stack", ui.Box { w: .Fixed { pt: track_w }, h: .Fixed { pt: track_h } }) { mut v =>
+                v.canvas_static("tl_rails_canvas", ui.Size { w: track_w, h: track_h }) { mut c =>
+                    paint_timeline_rails(mut c, s, track_w, track_h)
+                }
+
+                v.col("tl_lanes_grid", ui.Box { w: .Fixed { pt: track_w }, h: .Fixed { pt: track_h }, gap: 2.0 }) { mut v =>
+                    for lane_i in 0..actors.len() {
+                        let lane_actor = actors[lane_i]
+                        v.row_at("tl_lane_row", lane_i, ui.Box {
+                            w: .Fixed { pt: track_w },
+                            h: .Fixed { pt: 30.0 },
+                            align: .Center,
+                        }) { mut v =>
+                            for ev_i in 0..count {
+                                let ev = s.trace.events[ev_i]
+                                let is_selected = ev.seq == s.selected_seq
+                                let is_past = ev_i <= cur_idx
+                                let tone = event_tone(ev.kind, ev.decision)
+
+                                v.row_at("tl_cell", ev_i, ui.Box {
+                                    w: .Fixed { pt: col_w },
+                                    h: .Fixed { pt: 30.0 },
+                                    align: .Center,
+                                    justify: .Center,
+                                }) { mut v =>
+                                    v.on_click(Msg.SelectEvent { seq: ev.seq })
+                                    if ev.actor == lane_actor {
+                                        let m_bg = if is_past || is_selected { tone.bg } else { bg_track() }
+                                        let m_bdr = if is_selected {
+                                            ink_primary()
+                                        } else if is_past {
+                                            tone.fg
+                                        } else {
+                                            tone.border
+                                        }
+                                        let m_bw = if is_selected { 1.75 } else { 1.0 }
+                                        let m_op = if is_past || is_selected { 1.0 } else { 0.42 }
+                                        let marker_st = v.style(ui.Style {
+                                            bg: .Some(m_bg),
+                                            hover_bg: .Some(ui.Color.mix_srgb(tone.bg, tone.fg, 0.22)),
+                                            border: .Some(m_bdr),
+                                            border_w: m_bw,
+                                            radius: 4.5,
+                                            opacity: m_op,
+                                            color: .Some(if is_selected { ink_primary() } else { tone.fg }),
+                                            font: ui.Font.aligned(9.5, ui.FACE_TABULAR_MONO, .Center),
+                                        })
+                                        v.button_box(
+                                            "mk",
+                                            event_marker_glyph(ev.kind),
+                                            .Fixed { pt: marker_w },
+                                            .Fixed { pt: 19.0 },
+                                            marker_st,
+                                            Msg.SelectEvent { seq: ev.seq },
+                                        )
+                                    } else if ev.target == lane_actor {
+                                        let dot_col = tone.fg.with_alpha(if is_past { 0.72 } else { 0.26 })
+                                        let dot_st = v.style(ui.Style {
+                                            bg: .Some(dot_col),
+                                            radius: 3.0,
+                                        })
+                                        v.rect("tgt_dot", ui.Box {
+                                            w: .Fixed { pt: 6.0 },
+                                            h: .Fixed { pt: 6.0 },
+                                            style: dot_st,
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

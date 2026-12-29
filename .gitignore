@@ -1,0 +1,15 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+.blood/
+build/
+dist/
+target/
+node_modules/
+*.o
+*.tmp
+agent-chaos-lab
+agent-chaos-cli
+!docs/screenshots/*.png
+!fixtures/*.json

@@ -1,0 +1,505 @@
+namespace chaos.sim
+
+layer TraceStore.Memory: TraceStore needs { std.sys.Fs } {
+    fn save_json(path: str, json: str) fails { std.sys.IoError } {
+        std.sys.write_text(path, json)?
+    }
+
+    fn load_json(path: str) -> str fails { std.sys.IoError } {
+        try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
+            e => fail e,
+        }
+    }
+}
+
+test "all seven default scenarios pass six trace checks with the expected outcomes" {
+    let ids = all_scenarios()
+    assert ids.len() == 7
+    for id in ids {
+        let trace = run_simulation(id, id.default_seed())
+        let checked = verify_trace(trace)
+        assert trace.verification == checked
+        assert checked.all_passed
+        assert checked.invariants_checked == 6
+        assert trace.summary.scenario_outcome == id.expected_outcome()
+        assert trace.summary.trace_hash_hex.len() == 16
+        assert trace.summary.tasks_completed + trace.summary.tasks_failed == trace.summary.tasks_total
+        match id {
+            .DuplicateCompletion => assert trace.summary.duplicates_suppressed >= 1,
+            .ConflictingWrites | .DelayedService => assert trace.summary.stale_or_conflict_rejected >= 1,
+            .BudgetExhaustion => {
+                assert trace.summary.tasks_failed >= 1 && trace.summary.tasks_completed == 0
+                assert trace.summary.budget_remaining == 0
+            },
+            _ => (),
+        }
+        if id == .NormalPass {
+            assert trace.summary.faults_injected == 0
+            assert first_fault_step(trace) == trace.events.len()
+        } else {
+            assert trace.summary.faults_injected >= 1
+            assert first_fault_step(trace) < trace.events.len()
+        }
+    }
+}
+
+test "fault snapshots retain the failed worker, active lease, and edge" {
+    let crash = run_simulation(.WorkerCrash, 77)
+    let fault = first_fault_step(crash)
+    assert crash.events[fault].kind == .FaultWorkerCrash
+    let at = snapshot_at(crash, fault)
+    assert at.nodes[1].actor == .WorkerAlpha
+    assert at.nodes[1].status == .Crashed
+    assert at.active_locks.len() == 1
+    assert at.active_locks[0].scope == "sim/core"
+    assert at.active_locks[0].owner == .WorkerAlpha
+    assert (at.edges.any { e => e.from_actor == .WorkerAlpha && e.to_actor == .Orchestrator && e.status == .Faulted })
+    assert snapshot_at(crash, fault + 1).active_locks.is_empty()
+
+    let quota = run_simulation(.QuotaExhaustion, 42)
+    let quota_fault = first_fault_step(quota)
+    assert quota.events[quota_fault].kind == .FaultQuotaExhausted
+    assert snapshot_at(quota, quota_fault).nodes[1].status == .Faulted
+}
+
+test "snapshot prefixes agree with event ticks and final cumulative telemetry" {
+    for id in all_scenarios() {
+        let trace = run_simulation(id, id.default_seed())
+        for index in 0..trace.events.len() {
+            let at = snapshot_at(trace, index)
+            assert at.step_idx == index && at.tick_ms == trace.events[index].tick_ms
+            assert at.budget_remaining == trace.events[index].budget_remaining
+            assert at.active_locks.len() <= 1
+        }
+        let end = snapshot_at(trace, trace.events.len() - 1)
+        let summary = trace.summary
+        assert end.finished && end.active_locks.is_empty()
+        assert end.tasks_completed == summary.tasks_completed && end.tasks_failed == summary.tasks_failed
+        assert end.total_attempts == summary.total_attempts && end.faults_injected == summary.faults_injected
+        assert end.duplicates_suppressed == summary.duplicates_suppressed
+        assert end.stale_or_conflict_rejected == summary.stale_or_conflict_rejected
+        assert end.retries_scheduled == summary.retries_scheduled
+        assert end.budget_initial == summary.budget_initial && end.budget_remaining == summary.budget_remaining
+        assert end.halted == (summary.scenario_outcome == .HaltedUnrecoverable)
+    }
+}
+
+test "overlaps use literal slash-delimited boundaries in both directions" {
+    assert scopes_overlap("sim/core", "sim/core/engine")
+    assert scopes_overlap("sim/core/engine", "sim/core")
+    assert !scopes_overlap("sim/core", "sim/core2")
+    assert scopes_overlap("sim/core", "sim/core")
+    assert !scopes_overlap("sim/core", "sim/docs")
+}
+
+test "all six planted traces hit their independently checked invariants" {
+    let planted = planted_violation_traces()
+    assert planted.len() == 6
+    for entry in planted {
+        let (id, trace) = entry
+        assert trace.verification.all_passed
+        let actual = verify_trace(trace)
+        assert !actual.all_passed
+        assert (actual.violations.any { v => v.invariant == id })
+        assert (actual.checks.any { c => c.id == id && !c.passed })
+    }
+    let checks = check_all_planted_violations()
+    assert checks.len() == 6
+    for check in checks {
+        let (_, caught, message) = check
+        assert caught && !message.is_empty()
+    }
+}
+
+test "the verifier rejects overlapping acquisitions and malformed trace structure" {
+    let trace = run_simulation(.ConflictingWrites, 311)
+    let conflict = event_index(trace, .ConflictingWriteAttempt)
+    trace.events[conflict].kind = .ScopeLockAcquired
+    trace.events[conflict].decision = .Accepted
+    trace.events[0].simulated = false
+    trace.events[1].seq = 0
+    trace.events[2].detail = ""
+    let checked = verify_trace(trace)
+    assert (checked.violations.any { v => v.invariant == .SingleActiveWriter && v.seq == conflict })
+    assert (checked.violations.any { v => v.invariant == .TerminateOnUnrecoverable })
+}
+
+priv fn timing_differs(a: SimulationTrace, b: SimulationTrace) -> bool {
+    if a.events.len() != b.events.len() { return true }
+    for i in 0..a.events.len() {
+        if a.events[i].tick_ms != b.events[i].tick_ms { return true }
+    }
+    false
+}
+
+test "sampled replay is byte-identical and seed and scenario changes diverge" {
+    let scenarios = all_scenarios()
+    verify.property(seed: 273, trials: 72) { mut t =>
+        let index = t.pick(scenarios.len())
+        let scenario = scenarios[index]
+        let other = scenarios[(index + 1) % scenarios.len()]
+        let seed = t.draw<u64>()
+        let a = run_simulation(scenario, seed)
+        let changed_seed = run_simulation(scenario, seed ^ 1)
+        let changed_scenario = run_simulation(other, seed)
+        let timing_varied = timing_differs(a, changed_seed) ||
+            timing_differs(a, run_simulation(scenario, seed ^ 2)) ||
+            timing_differs(a, run_simulation(scenario, seed ^ 7))
+        verify_replay_determinism(scenario, seed) &&
+            a.summary.trace_hash_hex != changed_seed.summary.trace_hash_hex &&
+            a.summary.trace_hash_hex != changed_scenario.summary.trace_hash_hex &&
+            timing_varied
+    }
+}
+
+layer WorkerRuntime.BetaTimeout: WorkerRuntime {
+    fn evaluate(scenario: ScenarioId, attempt: Attempt) -> AttemptResult {
+        if scenario == .ConflictingWrites && attempt.worker == .WorkerBeta && attempt.number == 1 {
+            AttemptResult { outcome: .TimedOut, latency_ms: 40 }
+        } else {
+            AttemptResult { outcome: .Ready, latency_ms: 15 }
+        }
+    }
+}
+
+layer WorkerRuntime.AlwaysCrash: WorkerRuntime {
+    fn evaluate(_scenario: ScenarioId, _attempt: Attempt) -> AttemptResult {
+        AttemptResult { outcome: .Crashed, latency_ms: 15 }
+    }
+}
+
+test "adversarial verifier regressions reject all Gate 1 bypasses" {
+    // 1. Beta commits without owning lease while Alpha holds parent lease.
+    let no_lease = run_simulation(.ConflictingWrites, 311)
+    let alpha_rel = event_index(no_lease, .ScopeLockReleased)
+    let t2_disp = no_lease.events[alpha_rel].clone()
+    t2_disp.task_id = "T-2"
+    t2_disp.scope = "sim/core/engine"
+    t2_disp.actor = .Orchestrator
+    t2_disp.target = .WorkerBeta
+    t2_disp.kind = .TaskDispatched
+    t2_disp.revision = 2
+    t2_disp.attempt = 1
+    t2_disp.decision = .Accepted
+    t2_disp.budget_remaining = 2
+    let t2_vstart = t2_disp.clone()
+    t2_vstart.actor = .WorkerBeta
+    t2_vstart.target = .ReviewerGate
+    t2_vstart.kind = .VerificationStarted
+    t2_vstart.decision = .Observed
+    let t2_vpass = t2_disp.clone()
+    t2_vpass.actor = .ReviewerGate
+    t2_vpass.target = .WorkerBeta
+    t2_vpass.kind = .VerificationPassed
+    let t2_commit = t2_disp.clone()
+    t2_commit.kind = .CommitAccepted
+    insert_event(mut no_lease.events, alpha_rel, move t2_commit)
+    insert_event(mut no_lease.events, alpha_rel, move t2_vpass)
+    insert_event(mut no_lease.events, alpha_rel, move t2_vstart)
+    insert_event(mut no_lease.events, alpha_rel, move t2_disp)
+    let no_lease_check = verify_trace(no_lease)
+    assert !no_lease_check.all_passed
+    assert (no_lease_check.violations.any { v => v.invariant == .SingleActiveWriter })
+
+    // 2. Observed conflicting write attempt is rejected.
+    let obs_conflict = run_simulation(.ConflictingWrites, 311)
+    obs_conflict.events[event_index(obs_conflict, .ConflictingWriteAttempt)].decision = .Observed
+    assert (verify_trace(obs_conflict).violations.any { v => v.invariant == .SingleActiveWriter })
+
+    // 3. Budget exhausted with halt removed is rejected.
+    let no_halt = run_simulation(.BudgetExhaustion, 509)
+    let h_idx = event_index(no_halt, .BudgetExhaustedHalt)
+    let trimmed: Vec<TraceEvent> = []
+    for i in 0..no_halt.events.len() {
+        if i != h_idx {
+            let e = no_halt.events[i].clone()
+            e.seq = trimmed.len()
+            trimmed.push(move e)
+        }
+    }
+    no_halt.events = move trimmed
+    assert (verify_trace(no_halt).violations.any { v => v.invariant == .TerminateOnUnrecoverable })
+
+    // 4. Rejected halt decision is rejected by verifier.
+    let rej_halt = run_simulation(.BudgetExhaustion, 509)
+    rej_halt.events[event_index(rej_halt, .BudgetExhaustedHalt)].decision = .Rejected
+    assert (verify_trace(rej_halt).violations.any { v => v.invariant == .TerminateOnUnrecoverable })
+
+    // 5. Observed VerificationStarted after halt is rejected (with monotonic timestamp).
+    let post_halt = run_simulation(.BudgetExhaustion, 509)
+    let fin = post_halt.events.len() - 1
+    let obs_v = post_halt.events[event_index(post_halt, .TaskDispatched)].clone()
+    obs_v.tick_ms = post_halt.events[fin].tick_ms
+    obs_v.kind = .VerificationStarted
+    obs_v.decision = .Observed
+    obs_v.actor = .WorkerAlpha
+    obs_v.target = .ReviewerGate
+    obs_v.budget_remaining = 0
+    insert_event(mut post_halt.events, fin, move obs_v)
+    assert (verify_trace(post_halt).violations.any { v =>
+        v.invariant == .TerminateOnUnrecoverable && v.message == "Progress recorded after the halt"
+    })
+
+    // 6. Minimal [ScenarioStart, ScenarioFinished] trace is rejected.
+    let minimal = run_simulation(.NormalPass, 42)
+    let end_ev = minimal.events[minimal.events.len() - 1].clone()
+    end_ev.seq = 1
+    minimal.events = [minimal.events[0].clone(), move end_ev]
+    assert (verify_trace(minimal).violations.any { v => v.invariant == .TerminateOnUnrecoverable })
+
+    // 7. Duplicate RetryScheduled exceeding max_retries is rejected.
+    let dup_retry = run_simulation(.QuotaExhaustion, 42)
+    let r_idx = event_index(dup_retry, .RetryScheduled)
+    insert_event(mut dup_retry.events, r_idx + 1, dup_retry.events[r_idx].clone())
+    assert (verify_trace(dup_retry).violations.any { v => v.invariant == .BoundedRetriesAndBudget })
+
+    // 8. Injected Beta timeout on ConflictingWrites stays within max_retries and passes verifier.
+    let contested_timeout = provide { ChaosClock.Deterministic, ChaosRng.Seeded(311), WorkerRuntime.BetaTimeout } {
+        run_simulation_with_services(.ConflictingWrites, 311)
+    }
+    let contested_check = verify_trace(contested_timeout)
+    assert contested_check.all_passed
+
+    // 9. Self-verified and self-committed work is rejected.
+    let self_verify = run_simulation(.NormalPass, 42)
+    let vs = event_index(self_verify, .VerificationStarted)
+    let vp = event_index(self_verify, .VerificationPassed)
+    let cm = event_index(self_verify, .CommitAccepted)
+    self_verify.events[vs].decision = .Rejected
+    self_verify.events[vp].actor = .WorkerAlpha
+    self_verify.events[cm].actor = .WorkerAlpha
+    assert (verify_trace(self_verify).violations.any { v => v.invariant == .FailedNeverVerified })
+
+    // 10. Ignored scheduled retry revision is rejected.
+    let bad_rev = run_simulation(.QuotaExhaustion, 42)
+    let ri = event_index(bad_rev, .RetryScheduled)
+    bad_rev.events[ri].revision = 2
+    assert (verify_trace(bad_rev).violations.any { v => v.invariant == .RejectStaleRevision })
+
+    // 11. Unsuppressed DuplicateCallbackReceived is rejected.
+    let unsupp = run_simulation(.DuplicateCompletion, 204)
+    let sup_idx = event_index(unsupp, .DuplicateSuppressed)
+    let without_sup: Vec<TraceEvent> = []
+    for i in 0..unsupp.events.len() {
+        if i != sup_idx {
+            let e = unsupp.events[i].clone()
+            e.seq = without_sup.len()
+            without_sup.push(move e)
+        }
+    }
+    unsupp.events = move without_sup
+    assert (verify_trace(unsupp).violations.any { v => v.invariant == .AtMostOneCommitPerTask })
+
+    // 12. Substituting an unplanned task id/scope in place of T-2 is rejected.
+    let substituted = run_simulation(.NormalPass, 42)
+    for i in 0..substituted.events.len() {
+        if substituted.events[i].task_id == "T-2" {
+            substituted.events[i].task_id = "T-99"
+        }
+    }
+    assert (verify_trace(substituted).violations.any { v => v.invariant == .TerminateOnUnrecoverable })
+
+    // 13. Commit during an unfinished review (duplicate VerificationStarted) is rejected.
+    let in_flight = run_simulation(.NormalPass, 42)
+    let commit_at = event_index(in_flight, .CommitAccepted)
+    let restart = in_flight.events[event_index(in_flight, .VerificationStarted)].clone()
+    insert_event(mut in_flight.events, commit_at, move restart)
+    assert (verify_trace(in_flight).violations.any { v => v.invariant == .FailedNeverVerified })
+
+    // 14. DuplicateSuppressed with a mismatched attempt tuple is rejected.
+    let wrong_dup = run_simulation(.DuplicateCompletion, 204)
+    let ds = event_index(wrong_dup, .DuplicateSuppressed)
+    wrong_dup.events[ds].attempt = 9
+    assert (verify_trace(wrong_dup).violations.any { v => v.invariant == .AtMostOneCommitPerTask })
+
+    // 15. Overriding trace budget_limit and max_retries beyond the scenario plan is rejected.
+    let overridden = run_simulation(.BudgetExhaustion, 509)
+    overridden.budget_limit = 3
+    overridden.max_retries = 2
+    assert (verify_trace(overridden).violations.any { v => v.invariant == .BoundedRetriesAndBudget })
+
+    // 16. Continuing T-2 after T-1 becomes unrecoverable before the halt is rejected.
+    let after_unrec = provide { ChaosClock.Deterministic, ChaosRng.Seeded(42), WorkerRuntime.AlwaysCrash } {
+        run_simulation_with_services(.NormalPass, 42)
+    }
+    let halt_pos = event_index(after_unrec, .BudgetExhaustedHalt)
+    let t2_after = after_unrec.events[event_index(after_unrec, .TaskDispatched)].clone()
+    t2_after.task_id = "T-2"
+    t2_after.scope = "sim/docs"
+    t2_after.revision = 0
+    t2_after.attempt = 1
+    t2_after.tick_ms = after_unrec.events[halt_pos].tick_ms
+    t2_after.budget_remaining = 1
+    insert_event(mut after_unrec.events, halt_pos, move t2_after)
+    assert (verify_trace(after_unrec).violations.any { v => v.invariant == .TerminateOnUnrecoverable })
+
+    // 17. Invalid failure provenance cannot authorize retries.
+    let no_review_vfail = run_simulation(.QuotaExhaustion, 42)
+    let qf1 = event_index(no_review_vfail, .FaultQuotaExhausted)
+    no_review_vfail.events[qf1].kind = .VerificationFailed
+    no_review_vfail.events[qf1].actor = .ReviewerGate
+    no_review_vfail.events[qf1].target = .WorkerAlpha
+    no_review_vfail.events[qf1].decision = .Rejected
+    assert (verify_trace(no_review_vfail).violations.any { v => v.invariant == .FailedNeverVerified })
+
+    let accepted_vfail = run_simulation(.QuotaExhaustion, 42)
+    let qf2 = event_index(accepted_vfail, .FaultQuotaExhausted)
+    accepted_vfail.events[qf2].kind = .VerificationFailed
+    accepted_vfail.events[qf2].actor = .ReviewerGate
+    accepted_vfail.events[qf2].target = .WorkerAlpha
+    accepted_vfail.events[qf2].decision = .Accepted
+    assert (verify_trace(accepted_vfail).violations.any { v => v.invariant == .FailedNeverVerified })
+
+    let wrong_worker_fault = run_simulation(.QuotaExhaustion, 42)
+    let qf3 = event_index(wrong_worker_fault, .FaultQuotaExhausted)
+    wrong_worker_fault.events[qf3].actor = .WorkerBeta
+    assert (verify_trace(wrong_worker_fault).violations.any { v => v.invariant == .FailedNeverVerified })
+
+    // 18. Halt referencing an unrelated attempt tuple is rejected.
+    let bad_halt = run_simulation(.BudgetExhaustion, 509)
+    let bh = event_index(bad_halt, .BudgetExhaustedHalt)
+    bad_halt.events[bh].revision = 0
+    bad_halt.events[bh].attempt = 1
+    bad_halt.events[bh].scope = "unrelated"
+    bad_halt.events[bh].target = .ReviewerGate
+    assert (verify_trace(bad_halt).violations.any { v => v.invariant == .TerminateOnUnrecoverable })
+
+    // 19. FailoverAssigned with an unrelated scope is rejected.
+    let bad_failover = run_simulation(.QuotaExhaustion, 42)
+    let fo = event_index(bad_failover, .FailoverAssigned)
+    bad_failover.events[fo].scope = "unrelated"
+    assert (verify_trace(bad_failover).violations.any { v => v.invariant == .BoundedRetriesAndBudget })
+
+    // 20. Retry dispatch before failed lease reclamation is rejected.
+    let early_retry = run_simulation(.QuotaExhaustion, 42)
+    let rel_idx = event_index(early_retry, .ScopeLockReleased)
+    let rel_ev = early_retry.events[rel_idx].clone()
+    let reordered: Vec<TraceEvent> = []
+    for i in 0..early_retry.events.len() {
+        if i != rel_idx {
+            let e = early_retry.events[i].clone()
+            e.seq = reordered.len()
+            reordered.push(move e)
+        }
+        if early_retry.events[i].kind == .TaskDispatched && early_retry.events[i].attempt == 2 {
+            let inserted = rel_ev.clone()
+            inserted.seq = reordered.len()
+            inserted.tick_ms = early_retry.events[i].tick_ms
+            inserted.budget_remaining = early_retry.events[i].budget_remaining
+            reordered.push(move inserted)
+        }
+    }
+    early_retry.events = move reordered
+    assert (verify_trace(early_retry).violations.any { v => v.invariant == .SingleActiveWriter })
+
+    // 21. Lease turnover between VerificationPassed and CommitAccepted is rejected.
+    let turnover = run_simulation(.NormalPass, 42)
+    let cm_at = event_index(turnover, .CommitAccepted)
+    let acq = turnover.events[event_index(turnover, .ScopeLockAcquired)].clone()
+    let rel = acq.clone()
+    rel.kind = .ScopeLockReleased
+    rel.actor = .Orchestrator
+    rel.target = .WorkerAlpha
+    rel.tick_ms = turnover.events[cm_at].tick_ms
+    rel.budget_remaining = turnover.events[cm_at].budget_remaining
+    acq.tick_ms = rel.tick_ms
+    acq.budget_remaining = rel.budget_remaining
+    insert_event(mut turnover.events, cm_at, move acq)
+    insert_event(mut turnover.events, cm_at, move rel)
+    let turnover_check = verify_trace(turnover)
+    assert (turnover_check.violations.any { v => v.invariant == .SingleActiveWriter })
+    assert (turnover_check.violations.any { v => v.invariant == .FailedNeverVerified })
+
+    // 22. Observed failover with bad scope and same-worker failover are rejected.
+    let obs_fo = run_simulation(.QuotaExhaustion, 42)
+    let fo2 = event_index(obs_fo, .FailoverAssigned)
+    obs_fo.events[fo2].scope = "bad"
+    obs_fo.events[fo2].decision = .Observed
+    assert (verify_trace(obs_fo).violations.any { v => v.invariant == .BoundedRetriesAndBudget })
+
+    let same_worker_fo = run_simulation(.DelayedService, 108)
+    let ds_retry = event_index(same_worker_fo, .RetryScheduled)
+    let fake_fo = same_worker_fo.events[ds_retry].clone()
+    fake_fo.kind = .FailoverAssigned
+    insert_event(mut same_worker_fo.events, ds_retry + 1, move fake_fo)
+    assert (verify_trace(same_worker_fo).violations.any { v => v.invariant == .BoundedRetriesAndBudget })
+
+    // 23. Accepted CommitRejected with UnverifiedWork around halt is rejected.
+    let bad_crej = run_simulation(.BudgetExhaustion, 509)
+    let h_pos = event_index(bad_crej, .BudgetExhaustedHalt)
+    let crej = bad_crej.events[h_pos].clone()
+    crej.kind = .CommitRejected
+    crej.decision = .Accepted
+    crej.reason = .UnverifiedWork
+    insert_event(mut bad_crej.events, h_pos, move crej)
+    assert (verify_trace(bad_crej).violations.any { v => v.invariant == .FailedNeverVerified })
+}
+
+test "snapshot review edges reset between tasks and clear cleanly on failure" {
+    let normal = run_simulation(.NormalPass, 42)
+    let snap = snapshot_at(normal, 9)
+    assert (snap.edges.any { e => e.from_actor == .WorkerAlpha && e.to_actor == .ReviewerGate && e.status == .Active })
+    assert (snap.edges.any { e => e.from_actor == .ReviewerGate && e.to_actor == .WorkerAlpha && e.status == .Idle })
+
+    let failed = run_simulation(.NormalPass, 42)
+    let vp = event_index(failed, .VerificationPassed)
+    failed.events[vp].kind = .VerificationFailed
+    failed.events[vp].decision = .Rejected
+    let fail_snap = snapshot_at(failed, vp)
+    assert fail_snap.nodes[3].actor == .ReviewerGate && fail_snap.nodes[3].status == .Idle
+    assert fail_snap.nodes[1].actor == .WorkerAlpha && fail_snap.nodes[1].status == .Faulted
+    assert (fail_snap.edges.any { e => e.from_actor == .WorkerAlpha && e.to_actor == .ReviewerGate && e.status == .Idle })
+    assert (fail_snap.edges.any { e => e.from_actor == .ReviewerGate && e.to_actor == .WorkerAlpha && e.status == .Faulted })
+
+    // Exact per-invariant observation counts for NormalPass.
+    let obs = normal.verification.checks.map { c => c.observations }
+    assert obs.len() == 6
+    assert obs[0] == 10
+    assert obs[1] == 2
+    assert obs[2] == 4
+    assert obs[3] == 6
+    assert obs[4] == 16
+    assert obs[5] == 14
+}
+
+test "six invariants hold across generated scenarios and seeds" {
+    let scenarios = all_scenarios()
+    verify.property(seed: 394, trials: 128) { mut t =>
+        let scenario = scenarios[t.pick(scenarios.len())]
+        let trace = run_simulation(scenario, t.draw<u64>())
+        let checked = verify_trace(trace)
+        checked.all_passed && checked.invariants_checked == 6 && trace.summary.scenario_outcome == scenario.expected_outcome()
+    }
+}
+
+test "TraceStore round trips bytes and typed JSON in MemFs" {
+    let trace = run_simulation(.QuotaExhaustion, 42)
+    let json = serialize_trace_json(trace)
+    provide { std.sys.MemFs, TraceStore.Memory } {
+        TraceStore.save_json("/trace.json", json)?
+        let loaded = TraceStore.load_json("/trace.json")?
+        let decoded = std.json.decode<SimulationTrace>(loaded)?
+        assert loaded == json
+        assert decoded == trace
+        assert serialize_trace_json(decoded) == json
+    }
+}
+
+test "deterministic scheduler delivers timeout before the delayed worker" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let winner = race {
+            {
+                std.tasks.sleep(std.time.millis(120))?
+                "worker"
+            },
+            {
+                std.tasks.sleep(std.time.millis(25))?
+                "timeout"
+            },
+        }
+        assert winner == "timeout"
+    }
+}

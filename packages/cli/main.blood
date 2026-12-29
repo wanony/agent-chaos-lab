@@ -1,0 +1,528 @@
+namespace chaos.cli
+
+layer TraceStore.Fs: chaos.sim.TraceStore needs { std.sys.Fs } {
+    fn save_json(path: str, json: str) fails { std.sys.IoError } {
+        std.sys.write_text(path, json)?
+    }
+
+    fn load_json(path: str) -> str fails { std.sys.IoError } {
+        try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
+            e => fail e,
+        }
+    }
+}
+
+priv fn cli_error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("agent-chaos-cli: $message")
+    2
+}
+
+priv fn list_scenarios() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for id in chaos.sim.all_scenarios() {
+        let outcome = std.text.show(id.expected_outcome())
+        std.sys.Stdio.write_out("${id.slug()} | ${id.title()} | default seed ${id.default_seed()} | $outcome\n")?
+    }
+    0
+}
+
+priv fn timing_differs(a: chaos.sim.SimulationTrace, b: chaos.sim.SimulationTrace) -> bool {
+    if a.events.len() != b.events.len() { return true }
+    for i in 0..a.events.len() {
+        if a.events[i].tick_ms != b.events[i].tick_ms { return true }
+    }
+    false
+}
+
+priv fn verify_all() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ok = true
+    for id in chaos.sim.all_scenarios() {
+        let seed = id.default_seed()
+        let trace = chaos.sim.run_simulation(id, seed)
+        let changed = chaos.sim.run_simulation(id, seed + 57)
+        let outcome = std.text.show(trace.summary.scenario_outcome)
+        let report = trace.verification
+        let replay = chaos.sim.verify_replay_determinism(id, seed)
+        let hash_diverge = trace.summary.trace_hash_hex != changed.summary.trace_hash_hex
+        let timing_diverge = timing_differs(trace, changed)
+        let passed = report.all_passed && report.invariants_checked == 6
+        std.sys.Stdio.write_out("${id.slug()} | scenario outcome $outcome\n")?
+        std.sys.Stdio.write_out("  verification ${report.invariants_checked} invariants, passed=$passed | replay=$replay | hash_diverge=$hash_diverge | timing_diverge=$timing_diverge\n")?
+        for v in report.violations {
+            std.sys.Stdio.write_out("  ${std.text.show(v.invariant)} at event ${v.seq}: ${v.message}\n")?
+        }
+        ok = ok && passed && replay && hash_diverge && timing_diverge && trace.summary.scenario_outcome == id.expected_outcome()
+    }
+    if ok { 0 } else { 1 }
+}
+
+priv fn check_planted() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let checks = chaos.sim.check_all_planted_violations()
+    let ok = checks.len() == 6
+    for check in checks {
+        let (id, caught, message) = check
+        let verdict = if caught { "caught" } else { "missed" }
+        std.sys.Stdio.write_out("${std.text.show(id)} | $verdict | $message\n")?
+        ok = ok && caught
+    }
+    if ok { 0 } else { 1 }
+}
+
+priv fn run_scenario(args: Vec<str>) -> u8 needs { std.sys.Stdio, chaos.sim.TraceStore } fails { std.sys.IoError } {
+    if args.len() < 2 { return cli_error("--scenario requires a scenario slug") }
+    let slug = args[1]
+    let .Some(scenario) = chaos.sim.parse_slug(slug) else {
+        return cli_error("unknown scenario '$slug'. Use --list to see the available slugs")
+    }
+    let seed = scenario.default_seed()
+    let seed_seen = false
+    let out: Option<str> = .None
+    let index: u64 = 2
+    while index < args.len() {
+        let flag = args[index]
+        if flag != "--seed" && flag != "--out" { return cli_error("unknown argument '$flag'") }
+        if index + 1 >= args.len() || args[index + 1].is_empty() || args[index + 1].starts_with("--") {
+            return cli_error("$flag requires a value")
+        }
+        let value = args[index + 1]
+        if flag == "--seed" {
+            if seed_seen { return cli_error("--seed may only be specified once") }
+            for i in 0..value.len() {
+                let digit = value.byte(i)
+                if digit < 48 || digit > 57 { return cli_error("invalid seed '$value'. Expected an unsigned 64-bit decimal integer") }
+            }
+            seed = try {
+                std.num.parse_u64(value)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    return cli_error("invalid seed '$value'. Expected an unsigned 64-bit decimal integer")
+                },
+            }
+            seed_seen = true
+        } else {
+            if out.is_some() { return cli_error("--out may only be specified once") }
+            out = .Some(value.clone())
+        }
+        index += 2
+    }
+    let trace = chaos.sim.run_simulation(scenario, seed)
+    let json = chaos.sim.serialize_trace_json(trace)
+    if out is .Some(path) {
+        try {
+            chaos.sim.TraceStore.save_json(path, json)?
+        } catch {
+            std.sys.IoError { .. } => return cli_error("could not write trace to '$path'"),
+        }
+    } else {
+        std.sys.Stdio.write_out("$json\n")?
+    }
+    if trace.verification.all_passed { 0 } else { 1 }
+}
+
+@derive(std.Json)
+priv struct GateCaseSummary {
+    case_id: str,
+    candidate_revision: str,
+    naive_allows: bool,
+    decision: chaos.gate.GateDecision,
+    exit_code: u8,
+    primary_reason: chaos.gate.GateReasonCode,
+    expected_decision: chaos.gate.GateDecision,
+    expected_exit_code: u8,
+    matches_expected: bool,
+    report_hash_hex: str,
+}
+
+priv fn gate_label(decision: chaos.gate.GateDecision) -> str {
+    match decision {
+        .Allow => "ALLOW",
+        .Hold => "HOLD",
+        .Block => "BLOCK",
+    }
+}
+
+priv fn primary_reason(report: chaos.gate.GateReport) -> chaos.gate.GateReasonCode {
+    chaos.gate.primary_gate_reason(report).code
+}
+
+priv fn read_gate_input(path: str) -> Option<str> needs { std.sys.Stdio, chaos.sim.TraceStore } {
+    try {
+        .Some(chaos.sim.TraceStore.load_json(path)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            cli_error("could not read JSON from '$path'")
+            .None
+        },
+    }
+}
+
+priv fn write_gate_output(out: Option<str>, text: str, format: str) -> bool needs { std.sys.Stdio, chaos.sim.TraceStore } {
+    if out is .Some(path) {
+        try {
+            chaos.sim.TraceStore.save_json(path, text)?
+        } catch {
+            std.sys.IoError { .. } => {
+                cli_error("could not write gate $format to '$path'")
+                return false
+            },
+        }
+    }
+    true
+}
+
+priv fn print_gate_report(report: chaos.gate.GateReport) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let source = std.json.encode(report.source_origin)
+    let project = std.json.encode(report.project_id)
+    let revision = std.json.encode(report.candidate_revision)
+    std.sys.Stdio.write_out("DECISION: ${gate_label(report.decision)} (exit ${report.exit_code})\n")?
+    std.sys.Stdio.write_out("Candidate $project | rev $revision | clean=${report.working_tree_clean} | source $source\n")?
+    let naive = report.naive_baseline
+    std.sys.Stdio.write_out("Naive baseline: ${naive.naive_label} | diverges=${naive.diverges_from_gate} | ${naive.explanation}\n")?
+    let facts = report.observed_facts
+    std.sys.Stdio.write_out("Observed: ${facts.required_checks_total} required checks, ${facts.receipts_total} receipts, ${facts.checks_passed} passed, ${facts.checks_failed} failed\n")?
+    std.sys.Stdio.write_out("  ${facts.receipts_stale_or_wrong_rev} stale, ${facts.receipts_duplicate_or_conflict} duplicate/conflict, ${facts.receipts_unknown_or_interrupted} unknown/interrupted, ${facts.receipts_malformed_or_unsupported} malformed/unsupported, ${facts.unrecognized_extra_fields} unrecognized fields\n")?
+    for entry in report.reasons {
+        let check = if entry.check_id.is_empty() { "" } else { " check=${std.json.encode(entry.check_id)}" }
+        let receipt = if entry.receipt_id.is_empty() { "" } else { " receipt=${std.json.encode(entry.receipt_id)}" }
+        std.sys.Stdio.write_out("Reason: ${std.text.show(entry.code)}$check$receipt | ${entry.detail}\n")?
+    }
+    for note in report.uncertainty {
+        std.sys.Stdio.write_out("Uncertainty: $note\n")?
+    }
+    std.sys.Stdio.write_out("Next action: ${report.next_action}\nReport hash: ${report.report_hash_hex}\n")?
+}
+
+priv fn read_gate_receipt_dir(dir: str) -> Option<Vec<chaos.gate.ParsedReceipt>> needs { std.sys.Fs, std.sys.Stdio, chaos.sim.TraceStore } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            cli_error("could not list receipt directory '$dir'")
+            return .None
+        },
+    }
+    let separator = if dir.ends_with("/") { "" } else { "/" }
+    let names: Vec<str> = []
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        match entry.kind {
+            .File => names.push(entry.name.clone()),
+            .Dir | .Symlink | .Other => {
+                cli_error("refusing non-regular receipt entry '$dir$separator${entry.name}'")
+                return .None
+            },
+        }
+    }
+    names.sort()
+
+    let receipts: Vec<chaos.gate.ParsedReceipt> = []
+    for name in names {
+        let path = "$dir$separator$name"
+        let .Some(raw) = read_gate_input(path) else { return .None }
+        match chaos.gate.parse_receipt_file_json(raw, receipts.len()) {
+            .Ok(parsed) => {
+                for receipt in parsed { receipts.push(receipt.clone()) }
+            },
+            .Err(error) => {
+                cli_error("receipt JSON in '$path' at byte ${error.offset}: ${error.message}")
+                return .None
+            },
+        }
+    }
+    .Some(move receipts)
+}
+
+priv fn canonical_output_path(path: str) -> str needs { std.sys.Fs } {
+    let direct: Option<str> = try {
+        .Some(std.path.resolve(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if direct is .Some(resolved) {
+        return resolved
+    }
+    let cwd = try {
+        std.path.resolve(".")?
+    } catch {
+        std.sys.IoError { .. } => ".",
+    }
+    let full = if path.starts_with("/") {
+        path.clone()
+    } else {
+        "$cwd/$path"
+    }
+    let norm = std.path.normalize(full)
+    let slash_idx: Option<u64> = .None
+    for i in 0..norm.len() {
+        if norm.byte(i) == 47u8 {
+            slash_idx = .Some(i)
+        }
+    }
+    if slash_idx is .Some(idx) {
+        if idx > 0u64 {
+            let parent = "${norm[0u64..idx]}"
+            let leaf = "${norm[idx + 1u64..norm.len()]}"
+            let resolved_parent: Option<str> = try {
+                .Some(std.path.resolve(parent)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if resolved_parent is .Some(rp) {
+                return "$rp/$leaf"
+            }
+        }
+    }
+    norm
+}
+
+priv fn stat_lstat_id(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn stat_follow_id(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn same_file_id(a: Option<std.sys.Stat>, b: Option<std.sys.Stat>) -> bool {
+    if a is .Some(sa) {
+        if b is .Some(sb) {
+            return sa.dev == sb.dev && sa.inode == sb.inode && sa.inode_hi == sb.inode_hi
+        }
+    }
+    false
+}
+
+priv fn outputs_alias(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if canonical_output_path(a) == canonical_output_path(b) { return true }
+    if same_file_id(stat_lstat_id(a), stat_lstat_id(b)) { return true }
+    if same_file_id(stat_follow_id(a), stat_follow_id(b)) { return true }
+    false
+}
+
+priv fn remove_created_output(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("agent-chaos-cli: could not remove conflicting output '$path'")
+        },
+    }
+}
+
+priv fn is_dangling_symlink(path: str) -> bool needs { std.sys.Fs } {
+    if stat_lstat_id(path) is .Some(st) {
+        return st.kind == .Symlink && stat_follow_id(path).is_none()
+    }
+    false
+}
+
+priv fn dangling_symlinks_alias(a: str, b: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !is_dangling_symlink(a) || !is_dangling_symlink(b) { return false }
+    let target_a = canonical_output_path(a)
+    let created: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(target_a, .CreateNew)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = created else { return false }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("agent-chaos-cli: could not close alias probe '$target_a'")
+        },
+    }
+    let aliased = same_file_id(stat_follow_id(a), stat_follow_id(b))
+    remove_created_output(target_a)
+    aliased
+}
+
+priv fn read_gate_receipt_array(path: str) -> Option<Vec<chaos.gate.ParsedReceipt>> needs { std.sys.Stdio, chaos.sim.TraceStore } {
+    let .Some(raw) = read_gate_input(path) else { return .None }
+    match chaos.gate.parse_receipts_json(raw) {
+        .Ok(value) => .Some(move value),
+        .Err(error) => {
+            cli_error("receipts JSON at byte ${error.offset}: ${error.message}")
+            .None
+        },
+    }
+}
+
+priv fn run_gate(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, chaos.sim.TraceStore } fails { std.sys.IoError } {
+    let command = args[0]
+    let directory_mode = command == "--gate-dir"
+    let receipts_flag = if directory_mode { "--receipt-dir" } else { "--receipts" }
+    let receipts_path_kind = if directory_mode { "dir" } else { "path" }
+    let candidate: Option<str> = .None
+    let receipts: Option<str> = .None
+    let out: Option<str> = .None
+    let markdown: Option<str> = .None
+    let json = false
+    let index = 1u64
+    while index < args.len() {
+        let flag = args[index]
+        if flag == "--json" {
+            if json { return cli_error("--json may only be specified once") }
+            json = true
+            index += 1
+            continue
+        }
+        if flag != "--candidate" && flag != receipts_flag && flag != "--out" && flag != "--markdown" {
+            return cli_error("unknown gate argument '$flag'")
+        }
+        if index + 1 >= args.len() || args[index + 1].is_empty() || args[index + 1].starts_with("--") {
+            return cli_error("$flag requires a path")
+        }
+        let value = args[index + 1]
+        match flag {
+            "--candidate" => {
+                if candidate.is_some() { return cli_error("--candidate may only be specified once") }
+                candidate = .Some(value.clone())
+            },
+            "--out" => {
+                if out.is_some() { return cli_error("--out may only be specified once") }
+                out = .Some(value.clone())
+            },
+            "--markdown" => {
+                if markdown.is_some() { return cli_error("--markdown may only be specified once") }
+                markdown = .Some(value.clone())
+            },
+            _ => {
+                if receipts.is_some() { return cli_error("$receipts_flag may only be specified once") }
+                receipts = .Some(value.clone())
+            },
+        }
+        index += 2
+    }
+    let .Some(candidate_path) = candidate else { return cli_error("$command requires --candidate <path>") }
+    let .Some(receipts_path) = receipts else { return cli_error("$command requires $receipts_flag <$receipts_path_kind>") }
+    let out_lstat_before: Option<std.sys.Stat> = .None
+    let md_lstat_before: Option<std.sys.Stat> = .None
+    if out is .Some(out_path) {
+        if markdown is .Some(md_path) {
+            if outputs_alias(out_path, md_path) || dangling_symlinks_alias(out_path, md_path) {
+                return cli_error("--out and --markdown resolve to the same file")
+            }
+            out_lstat_before = stat_lstat_id(out_path)
+            md_lstat_before = stat_lstat_id(md_path)
+        }
+    }
+    let .Some(candidate_json) = read_gate_input(candidate_path) else { return 2 }
+    let parsed_candidate = match chaos.gate.parse_candidate_json(candidate_json) {
+        .Ok(value) => move value,
+        .Err(error) => return cli_error("candidate JSON at byte ${error.offset}: ${error.message}"),
+    }
+    let loaded_receipts = if directory_mode {
+        read_gate_receipt_dir(receipts_path)
+    } else {
+        read_gate_receipt_array(receipts_path)
+    }
+    let .Some(parsed_receipts) = loaded_receipts else { return 2 }
+    let report = chaos.gate.evaluate_gate(parsed_candidate, parsed_receipts)
+    let report_json = chaos.gate.serialize_gate_report_json(report)
+    if out is .Some(out_path) {
+        if markdown is .Some(md_path) {
+            let report_md = chaos.gate.render_gate_report_markdown(report, .None)
+            if out_lstat_before.is_some() && md_lstat_before.is_none() {
+                if !write_gate_output(markdown, report_md, "Markdown") { return 2 }
+                if outputs_alias(out_path, md_path) {
+                    remove_created_output(md_path)
+                    return cli_error("--out and --markdown resolve to the same file")
+                }
+                if !write_gate_output(out, report_json, "JSON") {
+                    remove_created_output(md_path)
+                    return 2
+                }
+            } else {
+                if !write_gate_output(out, report_json, "JSON") { return 2 }
+                if outputs_alias(out_path, md_path) {
+                    if out_lstat_before.is_none() {
+                        remove_created_output(out_path)
+                    }
+                    return cli_error("--out and --markdown resolve to the same file")
+                }
+                if !write_gate_output(markdown, report_md, "Markdown") {
+                    if out_lstat_before.is_none() {
+                        remove_created_output(out_path)
+                    }
+                    return 2
+                }
+            }
+        } else {
+            if !write_gate_output(out, report_json, "JSON") { return 2 }
+        }
+    } else if markdown.is_some() {
+        if !write_gate_output(markdown, chaos.gate.render_gate_report_markdown(report, .None), "Markdown") { return 2 }
+    }
+    if json { std.sys.Stdio.write_out("$report_json\n")? } else { print_gate_report(report)? }
+    report.exit_code
+}
+
+priv fn run_gate_bundle(args: Vec<str>) -> u8 needs { std.sys.Stdio, chaos.sim.TraceStore } fails { std.sys.IoError } {
+    let out: Option<str> = .None
+    if args.len() < 2 || args[1].is_empty() || args[1].starts_with("--") {
+        return cli_error("--gate-bundle requires a bundle path")
+    }
+    if args.len() != 2 {
+        if args.len() != 4 || args[2] != "--out" || args[3].is_empty() || args[3].starts_with("--") {
+            return cli_error("usage: --gate-bundle <path> [--out <path>]")
+        }
+        out = .Some(args[3].clone())
+    }
+    let .Some(bundle_json) = read_gate_input(args[1]) else { return 2 }
+    let bundle = match chaos.gate.parse_demo_bundle_json(bundle_json) {
+        .Ok(value) => move value,
+        .Err(error) => return cli_error("bundle JSON at byte ${error.offset}: ${error.message}"),
+    }
+    let summaries: Vec<GateCaseSummary> = []
+    let all_match = true
+    std.sys.Stdio.write_out("case_id | rev | naive | gate | exit | primary_reason\n")?
+    for entry in bundle.cases {
+        let report = chaos.gate.evaluate_gate(entry.candidate, entry.receipts)
+        let primary = primary_reason(report)
+        let matches = report.decision == entry.expected_decision && report.exit_code == entry.expected_exit_code
+        all_match = all_match && matches
+        std.sys.Stdio.write_out("${entry.case_id} | ${report.candidate_revision} | ${report.naive_baseline.naive_label} | ${gate_label(report.decision)} | ${report.exit_code} | ${std.text.show(primary)}\n")?
+        if !matches {
+            std.sys.Stdio.eprintln("agent-chaos-cli: ${entry.case_id} expected ${gate_label(entry.expected_decision)} (exit ${entry.expected_exit_code})")
+        }
+        summaries.push(GateCaseSummary {
+            case_id: entry.case_id.clone(), candidate_revision: report.candidate_revision.clone(),
+            naive_allows: report.naive_baseline.naive_allows, decision: report.decision, exit_code: report.exit_code,
+            primary_reason: primary, expected_decision: entry.expected_decision, expected_exit_code: entry.expected_exit_code,
+            matches_expected: matches, report_hash_hex: report.report_hash_hex.clone(),
+        })
+    }
+    if !write_gate_output(out, std.json.encode(summaries), "JSON") { return 2 }
+    if all_match { 0 } else { 1 }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, TraceStore.Fs } {
+        let args = std.os.args()
+        if args.is_empty() {
+            return cli_error("usage: --list | --scenario <slug> [--seed <n>] [--out <path>] | --verify-all | --check-planted | --gate --candidate <path> --receipts <path> [--out <path>] [--markdown <path>] [--json] | --gate-dir --candidate <path> --receipt-dir <dir> [--out <path>] [--markdown <path>] [--json] | --gate-bundle <path> [--out <path>]")
+        }
+        match args[0] {
+            "--list" if args.len() == 1 => list_scenarios()?,
+            "--verify-all" if args.len() == 1 => verify_all()?,
+            "--check-planted" if args.len() == 1 => check_planted()?,
+            "--scenario" => run_scenario(args)?,
+            "--gate" | "--gate-dir" => try { run_gate(args)? }
+                                      catch { std.sys.IoError { .. } => cli_error("could not print gate report") },
+            "--gate-bundle" => try { run_gate_bundle(args)? }
+                              catch { std.sys.IoError { .. } => cli_error("could not print gate bundle summary") },
+            command => cli_error("unknown command or extra arguments for '$command'"),
+        }
+    }
+}

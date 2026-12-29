@@ -1,0 +1,9 @@
+Package {
+    name: "chaos.cli"
+    entry: "chaos.cli.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "chaos.sim" },
+        Dep { name: "chaos.gate" },
+    ]
+}

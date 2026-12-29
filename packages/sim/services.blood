@@ -1,0 +1,100 @@
+namespace chaos.sim
+
+pub service ChaosClock {
+    fn now_ms() -> u64;
+    fn advance(delta_ms: u64) -> u64;
+}
+
+pub layer ChaosClock.Deterministic: ChaosClock {
+    let tick: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0)
+
+    fn now_ms() -> u64 { tick.get() }
+
+    fn advance(delta_ms: u64) -> u64 {
+        let next = tick.get() + delta_ms
+        tick.set(next)
+        next
+    }
+}
+
+pub service ChaosRng {
+    fn next_u64() -> u64;
+    fn next_bounded(max: u64) -> u64;
+}
+
+@overflow(wrap)
+priv fn splitmix_step(state: u64) -> (u64, u64) {
+    let next = state + 0x9e3779b97f4a7c15
+    let bits = (next ^ (next >> 30)) * 0xbf58476d1ce4e5b9
+    let mixed = (bits ^ (bits >> 27)) * 0x94d049bb133111eb
+    (next, mixed ^ (mixed >> 31))
+}
+
+pub layer ChaosRng.Seeded(seed: u64): ChaosRng {
+    let state: std.cell.Cell<u64> = std.cell.Cell.new(seed)
+
+    fn next_u64() -> u64 {
+        let (next, value) = splitmix_step(state.get())
+        state.set(next)
+        value
+    }
+
+    fn next_bounded(max: u64) -> u64 {
+        if max == 0 { return 0 }
+        let (next, value) = splitmix_step(state.get())
+        state.set(next)
+        value % max
+    }
+}
+
+pub struct Attempt {
+    pub worker: ActorId,
+    pub task_id: str,
+    pub scope: str,
+    pub revision: u64,
+    pub number: u64,
+}
+
+@derive(Copy, Eq)
+pub enum AttemptOutcome {
+    Ready,
+    QuotaExhausted,
+    TimedOut,
+    Crashed,
+    DuplicateCompletion,
+}
+
+@derive(Copy)
+pub struct AttemptResult {
+    pub outcome: AttemptOutcome,
+    pub latency_ms: u64,
+}
+
+pub service WorkerRuntime {
+    fn evaluate(scenario: ScenarioId, attempt: Attempt) -> AttemptResult;
+}
+
+pub layer WorkerRuntime.Simulated: WorkerRuntime needs { ChaosRng } {
+    fn evaluate(scenario: ScenarioId, attempt: Attempt) -> AttemptResult {
+        let outcome: AttemptOutcome = if scenario == .BudgetExhaustion {
+            .TimedOut
+        } else if attempt.worker == .WorkerAlpha && attempt.task_id == "T-1" && attempt.number == 1 && attempt.revision == 0 {
+            match scenario {
+                .QuotaExhaustion => .QuotaExhausted,
+                .DelayedService => .TimedOut,
+                .WorkerCrash => .Crashed,
+                .DuplicateCompletion => .DuplicateCompletion,
+                _ => .Ready,
+            }
+        } else {
+            .Ready
+        }
+        let latency = if outcome == .TimedOut { 100u64 } else { 20u64 }
+        AttemptResult { outcome, latency_ms: latency + ChaosRng.next_bounded(61) }
+    }
+}
+
+pub service TraceStore {
+    fn save_json(path: str, json: str) fails { std.sys.IoError };
+    fn load_json(path: str) -> str fails { std.sys.IoError };
+}

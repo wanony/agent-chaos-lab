@@ -1,0 +1,172 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="540" viewBox="0 0 1160 540" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">Agent Chaos Lab — Revision-Bound Release Gate Flow</title>
+  <desc id="diagram-desc">Flow diagram showing how a test run tied to Git HEAD produces a sanitized schema-v1 receipt evaluated by the pure Blood chaos.gate engine (caps: []). Precedence is Block over Hold over Allow: old SHA, stale, unbound, or missing evidence returns Hold (exit 3); current-revision failure, conflict, or dirty candidate tree returns Block (exit 1); matching clean checks on exact HEAD return Allow (exit 0). Exit 2 indicates usage, IO, or malformed JSON syntax. Local format and policy check only with no command execution, no cryptographic attestation, two-snapshot Git check, and offline simulated CI parity.</desc>
+
+  <defs>
+    <marker id="arrow-warm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#E6C28B"/>
+    </marker>
+    <marker id="arrow-neutral" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#9AA8BE"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#F0A854"/>
+    </marker>
+    <marker id="arrow-crimson" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#F2747E"/>
+    </marker>
+    <marker id="arrow-mint" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#4EDAA2"/>
+    </marker>
+  </defs>
+
+  <!-- Self-contained high-contrast dark frame so SVG is legible on both light and dark backgrounds -->
+  <rect x="8" y="8" width="1144" height="524" rx="14" fill="#10141C" stroke="#364156" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="42" fill="#F2EFE9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="700" letter-spacing="-0.2">Agent Chaos Lab — Revision-Bound Release Gate</text>
+  <text x="32" y="61" fill="#AAB5C7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">Test run tied to Git HEAD → sanitized schema-v1 receipt → pure Blood policy engine (fail-closed)</text>
+
+  <rect x="810" y="30" width="318" height="28" rx="6" fill="#282218" stroke="#6E5A38" stroke-width="1"/>
+  <text x="969" y="48" text-anchor="middle" fill="#E6C28B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="600">caps: [] · NO CMD EXEC · NO ATTESTATION</text>
+
+  <!-- Subtle column headers -->
+  <text x="32" y="81" fill="#8B97AB" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" letter-spacing="0.8">1. CAPTURE</text>
+  <text x="316" y="156" fill="#8B97AB" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" letter-spacing="0.8">2. NORMALIZED RECEIPT</text>
+  <text x="600" y="81" fill="#E6C28B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" letter-spacing="0.8">3. PURE BLOOD GATE</text>
+  <text x="872" y="81" fill="#8B97AB" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" letter-spacing="0.8">4. FAIL-CLOSED DECISION</text>
+
+  <!-- Column 1 Top: CandidateSpec -->
+  <rect x="32" y="88" width="240" height="122" rx="10" fill="#161B26" stroke="#2C3548" stroke-width="1.2"/>
+  <rect x="42" y="88" width="220" height="2.5" rx="1.25" fill="#E6C28B" opacity="0.72"/>
+  <text x="46" y="112" fill="#F2EFE9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">CandidateSpec (Policy + Git)</text>
+  <rect x="46" y="121" width="212" height="22" rx="4" fill="#111620" stroke="#252E40" stroke-width="1"/>
+  <text x="54" y="136" fill="#E6C28B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2">acl_receipt.py candidate</text>
+  <text x="46" y="162" fill="#AAB5C7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5">Reads policy JSON + read-only Git state</text>
+  <text x="46" y="179" fill="#AAB5C7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.6">candidate_revision · clean tree</text>
+  <text x="46" y="194" fill="#AAB5C7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.6">source_origin · required_checks</text>
+
+  <!-- Column 1 Bottom: Execution-Bound Run -->
+  <rect x="32" y="232" width="240" height="220" rx="10" fill="#161B26" stroke="#2C3548" stroke-width="1.2"/>
+  <rect x="42" y="232" width="220" height="2.5" rx="1.25" fill="#9AA8BE" opacity="0.62"/>
+  <text x="46" y="256" fill="#F2EFE9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Execution-Bound Run (run-junit)</text>
+  <rect x="46" y="266" width="212" height="36" rx="5" fill="#111620" stroke="#252E40" stroke-width="1"/>
+  <text x="152" y="281" text-anchor="middle" fill="#F2EFE9" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.7" font-weight="600">pre HEAD/clean → cmd → post</text>
+  <text x="152" y="295" text-anchor="middle" fill="#8B97AB" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.1">HEAD drift → unknown · tree edit → dirty</text>
+
+  <text x="46" y="324" fill="#AAB5C7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4">• Clears GIT_* overrides (shell=False)</text>
+  <text x="46" y="343" fill="#AAB5C7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4">• Refuses in-repo / symlink XML paths</text>
+  <text x="46" y="362" fill="#AAB5C7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4">• Scrubs tokens, emails, home paths</text>
+  <text x="46" y="381" fill="#AAB5C7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4">• Unlinks stale XML &amp; receipt pre-run</text>
+
+  <rect x="46" y="399" width="212" height="39" rx="6" fill="#261D14" stroke="#8C5928" stroke-width="1"/>
+  <text x="152" y="415" text-anchor="middle" fill="#F0A854" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="600">from-junit (pre-existing XML)</text>
+  <text x="152" y="430" text-anchor="middle" fill="#D9B996" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.6">unbound-imported-junit → HOLD</text>
+
+  <!-- Column 2: Schema v1 Receipt Dir -->
+  <rect x="316" y="164" width="240" height="288" rx="10" fill="#161B26" stroke="#2C3548" stroke-width="1.2"/>
+  <rect x="326" y="164" width="220" height="2.5" rx="1.25" fill="#9AA8BE" opacity="0.62"/>
+  <text x="330" y="189" fill="#F2EFE9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Schema v1 Receipt Dir</text>
+  <text x="330" y="206" fill="#8B97AB" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10">--gate-dir · sorted regular *.json</text>
+
+  <rect x="330" y="218" width="212" height="154" rx="6" fill="#111620" stroke="#252E40" stroke-width="1"/>
+  <text x="342" y="235" fill="#E6C28B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.9">schema_version: 1</text>
+  <text x="342" y="253" fill="#CFD7E5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.9">project_id / source_origin</text>
+  <text x="342" y="271" fill="#CFD7E5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.9">check_id / kind / producer</text>
+  <text x="342" y="289" fill="#F2EFE9" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.9" font-weight="700">revision: &lt;HEAD SHA&gt;</text>
+  <text x="342" y="307" fill="#CFD7E5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.9">working_tree_clean: true</text>
+  <text x="342" y="325" fill="#4EDAA2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.6">status: passed | failed</text>
+  <text x="380" y="342" fill="#4EDAA2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5">| interrupted | unknown</text>
+  <text x="342" y="360" fill="#8B97AB" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.2">recorded_at_utc: RFC-3339 Z</text>
+
+  <text x="330" y="392" fill="#AAB5C7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4">• Input commands never executed</text>
+  <text x="330" y="412" fill="#AAB5C7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4">• Raw summary/origin never forwarded</text>
+  <text x="330" y="432" fill="#AAB5C7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4">• Symlinks &amp; non-regular .json exit 2</text>
+
+  <!-- Column 3: Pure Blood Gate -->
+  <rect x="600" y="88" width="228" height="364" rx="10" fill="#161B26" stroke="#6E5A38" stroke-width="1.4"/>
+  <rect x="610" y="88" width="208" height="2.5" rx="1.25" fill="#E6C28B"/>
+  <text x="614" y="114" fill="#F2EFE9" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12.5" font-weight="700">chaos.gate (caps: [])</text>
+  <text x="614" y="133" fill="#AAB5C7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.2">Strict parser (rejects dup keys)</text>
+  <text x="614" y="148" fill="#8B97AB" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.7">Evaluator checks RFC-3339 UTC</text>
+
+  <line x1="614" y1="163" x2="814" y2="163" stroke="#2C3548" stroke-width="1"/>
+
+  <text x="614" y="182" fill="#8B97AB" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.3" font-weight="700" letter-spacing="0.7">PER REQUIRED CHECK</text>
+  <text x="614" y="203" fill="#CFD7E5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4">• revision == candidate HEAD</text>
+  <text x="614" y="222" fill="#CFD7E5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4">• project_id &amp; source_origin</text>
+  <text x="614" y="241" fill="#CFD7E5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4">• allowlisted producer &amp; kind</text>
+  <text x="614" y="260" fill="#CFD7E5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4">• clean tree &amp; unique receipt_id</text>
+  <text x="614" y="279" fill="#CFD7E5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4">• bounded CheckObservation</text>
+
+  <rect x="614" y="296" width="200" height="58" rx="7" fill="#282218" stroke="#6E5A38" stroke-width="1.1"/>
+  <text x="714" y="316" text-anchor="middle" fill="#E6C28B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" letter-spacing="0.8">PRECEDENCE</text>
+  <text x="714" y="339" text-anchor="middle" fill="#F2EFE9" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700">BLOCK &gt; HOLD &gt; ALLOW</text>
+
+  <text x="614" y="378" fill="#8B97AB" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.3" font-weight="700" letter-spacing="0.7">DETERMINISTIC OUTPUTS</text>
+  <text x="614" y="399" fill="#AAB5C7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.3">• JSON report + report_hash_hex</text>
+  <text x="614" y="418" fill="#AAB5C7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.3">• PR Markdown (--markdown)</text>
+  <text x="614" y="437" fill="#AAB5C7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.3">• Native Metal UI (chaos.app)</text>
+
+  <!-- Column 4A: HOLD -->
+  <rect x="872" y="88" width="256" height="110" rx="10" fill="#261D14" stroke="#B8712F" stroke-width="1.3"/>
+  <rect x="888" y="102" width="54" height="20" rx="4" fill="#3B2A19" stroke="#F0A854" stroke-width="0.9"/>
+  <text x="915" y="116" text-anchor="middle" fill="#F0A854" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="700">HOLD</text>
+  <rect x="949" y="102" width="58" height="20" rx="4" fill="#18120C" stroke="#8C5928" stroke-width="0.9"/>
+  <text x="978" y="116" text-anchor="middle" fill="#F0A854" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600">EXIT 3</text>
+  <text x="1112" y="116" text-anchor="end" fill="#D9B996" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.2">STALE / UNCERTAIN</text>
+
+  <text x="888" y="142" fill="#F2EFE9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.6" font-weight="700">Old SHA / Stale / Unbound / Missing</text>
+  <text x="888" y="160" fill="#D9CFC3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.1">Rev A receipt replayed on Rev B →</text>
+  <text x="888" y="175" fill="#F0A854" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.9">WrongRevisionStale (catches naive green)</text>
+  <text x="888" y="190" fill="#BFAEB0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5">Also: drift, duplicate ID, unknown, malformed</text>
+
+  <!-- Column 4B: BLOCK -->
+  <rect x="872" y="214" width="256" height="110" rx="10" fill="#281519" stroke="#BE3F4A" stroke-width="1.3"/>
+  <rect x="888" y="228" width="60" height="20" rx="4" fill="#3F1D23" stroke="#F2747E" stroke-width="0.9"/>
+  <text x="918" y="242" text-anchor="middle" fill="#F2747E" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="700">BLOCK</text>
+  <rect x="955" y="228" width="58" height="20" rx="4" fill="#1A0E10" stroke="#96343D" stroke-width="0.9"/>
+  <text x="984" y="242" text-anchor="middle" fill="#F2747E" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600">EXIT 1</text>
+  <text x="1112" y="242" text-anchor="end" fill="#E3AEB3" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.2">HARD STOP</text>
+
+  <text x="888" y="268" fill="#F2EFE9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.6" font-weight="700">Current-Revision Failure / Conflict</text>
+  <text x="888" y="286" fill="#E3CED0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.1">Failing check on HEAD → CheckFailed</text>
+  <text x="888" y="302" fill="#E3CED0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.1">Conflicting receipts or dirty candidate tree</text>
+  <text x="888" y="317" fill="#C9A8AC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="9.5">Always overrides stale / duplicate HOLD</text>
+
+  <!-- Column 4C: ALLOW -->
+  <rect x="872" y="340" width="256" height="112" rx="10" fill="#122620" stroke="#2B9B70" stroke-width="1.3"/>
+  <rect x="888" y="354" width="60" height="20" rx="4" fill="#193A30" stroke="#4EDAA2" stroke-width="0.9"/>
+  <text x="918" y="368" text-anchor="middle" fill="#4EDAA2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.2" font-weight="700">ALLOW</text>
+  <rect x="955" y="354" width="58" height="20" rx="4" fill="#0B1915" stroke="#247858" stroke-width="0.9"/>
+  <text x="984" y="368" text-anchor="middle" fill="#4EDAA2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600">EXIT 0</text>
+  <text x="1112" y="368" text-anchor="end" fill="#9ED7C0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.2">SHA MATCHED</text>
+
+  <text x="888" y="394" fill="#F2EFE9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.6" font-weight="700">All Required Checks Matched</text>
+  <text x="888" y="412" fill="#C7E3D7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.1">Clean HEAD; every required check has 1</text>
+  <text x="888" y="427" fill="#C7E3D7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.1">eligible passed receipt for exact SHA</text>
+  <text x="888" y="443" fill="#9BB5AA" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.1">Exit 2 = usage, IO, or bad JSON syntax</text>
+
+  <!-- Routing Arrows (zero crossings) -->
+  <!-- Top rail: CandidateSpec -> chaos.gate -->
+  <line x1="272" y1="126" x2="596" y2="126" stroke="#E6C28B" stroke-width="1.8" marker-end="url(#arrow-warm)"/>
+  <text x="436" y="117" text-anchor="middle" fill="#E6C28B" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="600">CandidateSpec (HEAD SHA + policy)</text>
+
+  <!-- Col 1 Bottom -> Col 2 -->
+  <line x1="272" y1="342" x2="312" y2="342" stroke="#9AA8BE" stroke-width="1.8" marker-end="url(#arrow-neutral)"/>
+
+  <!-- Col 2 -> Col 3 -->
+  <line x1="556" y1="308" x2="596" y2="308" stroke="#9AA8BE" stroke-width="1.8" marker-end="url(#arrow-neutral)"/>
+
+  <!-- Col 3 -> 3-way orthogonal bus -> Col 4A/4B/4C -->
+  <line x1="828" y1="269" x2="850" y2="269" stroke="#9AA8BE" stroke-width="1.6"/>
+  <circle cx="850" cy="269" r="3" fill="#E6C28B"/>
+  <path d="M 850 269 L 850 143 L 868 143" fill="none" stroke="#F0A854" stroke-width="1.7" marker-end="url(#arrow-amber)"/>
+  <line x1="850" y1="269" x2="868" y2="269" stroke="#F2747E" stroke-width="1.7" marker-end="url(#arrow-crimson)"/>
+  <path d="M 850 269 L 850 396 L 868 396" fill="none" stroke="#4EDAA2" stroke-width="1.7" marker-end="url(#arrow-mint)"/>
+
+  <!-- Bottom Honesty Strip -->
+  <rect x="32" y="474" width="1096" height="38" rx="8" fill="#141923" stroke="#252E40" stroke-width="1"/>
+  <text x="580" y="497" text-anchor="middle" fill="#9AA5B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.4">Limits: Local format/policy gate only · Two-snapshot Git check (not a sandbox) · Offline simulated CI parity (not live hosted CI) · No cryptographic attestation · Blood v0.0.24 pre-alpha</text>
+</svg>

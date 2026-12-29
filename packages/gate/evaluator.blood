@@ -1,0 +1,644 @@
+namespace chaos.gate
+
+priv struct ReceiptAssessment {
+    check_id: str,
+    valid_for_check: bool,
+    eligible: bool,
+    duplicate_id: bool,
+    malformed: bool,
+    stale: bool,
+    unknown: bool,
+    best_rejection: Option<GateReasonCode>,
+}
+
+priv fn normalize_observed_status(status: str) -> str {
+    if status == "" || status == "passed" || status == "failed" ||
+       status == "interrupted" || status == "unknown" {
+        return status.clone()
+    }
+    "unlisted"
+}
+
+pub fn gate_exit_code(decision: GateDecision) -> u8 {
+    match decision {
+        .Allow => 0u8,
+        .Block => 1u8,
+        .Hold => 3u8,
+    }
+}
+
+priv fn valid_kind(kind: str) -> bool {
+    kind == "build" || kind == "test" || kind == "review"
+}
+
+priv fn reason(mut report: GateReport, code: GateReasonCode, decision: GateDecision,
+               check_id: str, receipt_id: str, detail: str) {
+    report.reasons.push(GateReason {
+        code, decision, check_id: check_id.clone(), receipt_id: receipt_id.clone(), detail: detail.clone(),
+    })
+}
+
+priv fn parse_ascii_digits(s: str, start: u64, end: u64) -> Option<u64> {
+    if start >= end || end > s.len() { return .None }
+    let value: u64 = 0
+    for i in start..end {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        value = value * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(value)
+}
+
+priv fn is_ascii_digits(s: str, start: u64, end: u64) -> bool {
+    if start >= end || end > s.len() { return false }
+    for i in start..end {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+priv fn is_valid_utc_timestamp(ts: str) -> bool {
+    let n = ts.len()
+    if n < 20u64 { return false }
+    if ts.byte(4) != 45u8 || ts.byte(7) != 45u8 || ts.byte(10) != 84u8 ||
+       ts.byte(13) != 58u8 || ts.byte(16) != 58u8 || ts.byte(n - 1) != 90u8 {
+        return false
+    }
+    if n == 20u64 {
+        // Exact YYYY-MM-DDTHH:MM:SSZ
+    } else if n >= 22u64 && ts.byte(19) == 46u8 {
+        if !is_ascii_digits(ts, 20u64, n - 1) { return false }
+    } else {
+        return false
+    }
+    let .Some(year) = parse_ascii_digits(ts, 0u64, 4u64) else { return false }
+    let .Some(month) = parse_ascii_digits(ts, 5u64, 7u64) else { return false }
+    let .Some(day) = parse_ascii_digits(ts, 8u64, 10u64) else { return false }
+    let .Some(hour) = parse_ascii_digits(ts, 11u64, 13u64) else { return false }
+    let .Some(minute) = parse_ascii_digits(ts, 14u64, 16u64) else { return false }
+    let .Some(second) = parse_ascii_digits(ts, 17u64, 19u64) else { return false }
+    if year == 0u64 || month < 1u64 || month > 12u64 || hour > 23u64 || minute > 59u64 || second > 59u64 {
+        return false
+    }
+    let is_leap = (year % 4u64 == 0u64 && year % 100u64 != 0u64) || (year % 400u64 == 0u64)
+    let max_day = match month {
+        2u64 => if is_leap { 29u64 } else { 28u64 },
+        4u64 | 6u64 | 9u64 | 11u64 => 30u64,
+        _ => 31u64,
+    }
+    day >= 1u64 && day <= max_day
+}
+
+priv fn receipt_ids_of(parsed: ParsedReceipt) -> Vec<str> {
+    let ids = parsed.receipt_id_hints.clone()
+    if parsed.receipt is .Some(receipt) {
+        if !receipt.receipt_id.is_empty() && !(ids.any { id => id == receipt.receipt_id }) {
+            ids.push(receipt.receipt_id.clone())
+        }
+    }
+    move ids
+}
+
+priv fn validate_candidate(candidate: CandidateSpec, mut report: GateReport) {
+    if candidate.schema_version != contract_version() {
+        reason(mut report, .UnsupportedSchemaVersion, .Hold, "", "",
+               "Candidate schema_version ${candidate.schema_version} is unsupported.")
+    }
+    if !candidate.working_tree_clean {
+        reason(mut report, .CandidateDirtyTree, .Block, "", "", "The candidate reports a dirty working tree.")
+    }
+    if candidate.project_id.is_empty() || candidate.candidate_revision.is_empty() ||
+       candidate.source_origin.is_empty() || candidate.required_checks.is_empty() {
+        reason(mut report, .InvalidCandidatePolicy, .Block, "", "",
+               "The policy requires a project ID, candidate revision, source_origin and at least one required check.")
+    }
+    let ids: Vec<str> = []
+    for check in candidate.required_checks {
+        if check.check_id.is_empty() || !valid_kind(check.kind) {
+            reason(mut report, .InvalidCandidatePolicy, .Block, check.check_id, "",
+                   "A required check needs a nonempty ID and a build, test or review kind.")
+        }
+        if (ids.any { id => id == check.check_id }) {
+            reason(mut report, .InvalidCandidatePolicy, .Block, check.check_id, "", "The policy repeats this check ID.")
+        }
+        ids.push(check.check_id.clone())
+    }
+}
+
+priv fn receipt_check_id(parsed: ParsedReceipt) -> str {
+    if parsed.receipt is .Some(receipt) { return receipt.check_id.clone() }
+    parsed.check_id_hint.clone()
+}
+
+priv fn hold_reason_priority(code: GateReasonCode) -> u64 {
+    match code {
+        .CandidateDirtyTree => 0u64,
+        .WrongRevisionStale => 1u64,
+        .MalformedReceipt => 2u64,
+        .DuplicateReceiptId | .DuplicateCheckReceipt | .UnsupportedSchemaVersion |
+        .WrongProjectOrSource | .ReceiptDirtyTree | .ProducerNotAllowed | .CheckKindMismatch => 3u64,
+        .InterruptedOrUnknownStatus => 4u64,
+        .MissingRequiredCheck => 5u64,
+        _ => 6u64,
+    }
+}
+
+priv fn pick_better_hold_reason(current: Option<GateReasonCode>, candidate: GateReasonCode) -> Option<GateReasonCode> {
+    if current is .Some(existing) {
+        if hold_reason_priority(candidate) < hold_reason_priority(existing) {
+            return .Some(candidate)
+        }
+        return .Some(existing)
+    }
+    .Some(candidate)
+}
+
+priv fn reject_receipt(mut report: GateReport, mut result: ReceiptAssessment, parsed: ParsedReceipt,
+                       receipt_id: str, code: GateReasonCode, detail: str) {
+    result.best_rejection = pick_better_hold_reason(result.best_rejection, code)
+    let check_id = receipt_check_id(parsed)
+    let observed_revision = ""
+    let status = ""
+    if parsed.receipt is .Some(receipt) {
+        observed_revision = receipt.revision.clone()
+        status = normalize_observed_status(receipt.status)
+    }
+    reason(mut report, code, .Hold, check_id, receipt_id, detail)
+    report.rejected_receipts.push(ReceiptRejection {
+        receipt_id: receipt_id.clone(), check_id: move check_id, code,
+        observed_revision: move observed_revision, status: move status, detail: detail.clone(),
+    })
+}
+
+priv fn validate_receipt(candidate: CandidateSpec, parsed: ParsedReceipt, duplicated_ids: Vec<str>,
+                        mut report: GateReport) -> ReceiptAssessment {
+    let result = ReceiptAssessment {
+        check_id: receipt_check_id(parsed), valid_for_check: false, eligible: false,
+        duplicate_id: false, malformed: false, stale: false, unknown: false,
+        best_rejection: .None,
+    }
+    let ids = receipt_ids_of(parsed)
+    let duplicate = false
+    for id in ids {
+        if (duplicated_ids.any { dup => dup == id }) {
+            reject_receipt(mut report, mut result, parsed, id, .DuplicateReceiptId, "Receipt ID is duplicated across multiple receipts.")
+            duplicate = true
+        }
+    }
+    result.duplicate_id = duplicate
+
+    let receipt_id = if ids.is_empty() { "" } else { ids[0].clone() }
+    if parsed.has_duplicate_json_key || parsed.receipt.is_none() {
+        let detail = if parsed.has_duplicate_json_key {
+            "duplicate JSON key"
+        } else {
+            "malformed receipt structure or field type"
+        }
+        reject_receipt(mut report, mut result, parsed, receipt_id, .MalformedReceipt, "Receipt at index ${parsed.index}: $detail.")
+        report.observed_facts.receipts_malformed_or_unsupported += 1
+        result.malformed = true
+        return move result
+    }
+    let .Some(receipt) = parsed.receipt else { return move result }
+    if receipt.schema_version != contract_version() {
+        reject_receipt(mut report, mut result, parsed, receipt_id, .UnsupportedSchemaVersion,
+                       "Receipt schema_version ${receipt.schema_version} is unsupported.")
+        report.observed_facts.receipts_malformed_or_unsupported += 1
+        return move result
+    }
+    if receipt_id.is_empty() || receipt.check_id.is_empty() || receipt.project_id.is_empty() ||
+       receipt.revision.is_empty() || receipt.producer.is_empty() || receipt.source_origin.is_empty() ||
+       receipt.origin.is_empty() || receipt.recorded_at_utc.is_empty() {
+        reject_receipt(mut report, mut result, parsed, receipt_id, .MalformedReceipt,
+                       "A receipt identity, revision, producer, source_origin, origin or timestamp field is empty.")
+        report.observed_facts.receipts_malformed_or_unsupported += 1
+        result.malformed = true
+        return move result
+    }
+    if !is_valid_utc_timestamp(receipt.recorded_at_utc) {
+        reject_receipt(mut report, mut result, parsed, receipt_id, .MalformedReceipt,
+                       "Receipt recorded_at_utc must be a valid RFC-3339 UTC timestamp.")
+        report.observed_facts.receipts_malformed_or_unsupported += 1
+        result.malformed = true
+        return move result
+    }
+
+    let valid = true
+    if receipt.project_id != candidate.project_id {
+        reject_receipt(mut report, mut result, parsed, receipt_id, .WrongProjectOrSource,
+                       "The receipt project differs from the candidate project.")
+        valid = false
+    }
+    if receipt.source_origin != candidate.source_origin {
+        reject_receipt(mut report, mut result, parsed, receipt_id, .WrongProjectOrSource,
+                       "The receipt source_origin differs from the candidate source_origin.")
+        valid = false
+    }
+    if receipt.revision != candidate.candidate_revision {
+        reject_receipt(mut report, mut result, parsed, receipt_id, .WrongRevisionStale,
+                       "The receipt revision differs from the candidate revision.")
+        report.observed_facts.receipts_stale_or_wrong_rev += 1
+        result.stale = true
+        valid = false
+    }
+    if !receipt.working_tree_clean {
+        reject_receipt(mut report, mut result, parsed, receipt_id, .ReceiptDirtyTree, "The receipt reports a dirty working tree.")
+        valid = false
+    }
+
+    let required = false
+    for check in candidate.required_checks {
+        if check.check_id != receipt.check_id { continue }
+        required = true
+        if check.kind != receipt.kind {
+            reject_receipt(mut report, mut result, parsed, receipt_id, .CheckKindMismatch, "The receipt kind differs from the required kind.")
+            valid = false
+        }
+        if !check.allowed_producers.is_empty() && !(check.allowed_producers.any { p => p == receipt.producer }) {
+            reject_receipt(mut report, mut result, parsed, receipt_id, .ProducerNotAllowed, "The policy does not allow this producer for the check.")
+            valid = false
+        }
+        break
+    }
+    if !required && !valid_kind(receipt.kind) {
+        reject_receipt(mut report, mut result, parsed, receipt_id, .MalformedReceipt, "The receipt kind must be build, test or review.")
+        report.observed_facts.receipts_malformed_or_unsupported += 1
+        result.malformed = true
+        valid = false
+    }
+    if receipt.status != "passed" && receipt.status != "failed" {
+        reject_receipt(mut report, mut result, parsed, receipt_id, .InterruptedOrUnknownStatus,
+                       "The receipt status does not establish a pass or failure.")
+        report.observed_facts.receipts_unknown_or_interrupted += 1
+        result.unknown = true
+        valid = false
+    }
+    result.valid_for_check = valid
+    result.eligible = valid && !duplicate
+    move result
+}
+
+priv fn apply_check_hold_observation(mut observation: CheckObservation, matched_receipts: u64,
+                                      eligible_count: u64, code: GateReasonCode) {
+    observation.primary_reason = code
+    match code {
+        .WrongRevisionStale => {
+            observation.verdict = "STALE"
+            observation.evidence_note = "Stale or wrong-revision evidence ($matched_receipts receipt(s), $eligible_count eligible)."
+        },
+        .MalformedReceipt => {
+            observation.verdict = "REJECTED"
+            observation.evidence_note = "Malformed or unsupported receipt ($matched_receipts receipt(s), $eligible_count eligible)."
+        },
+        .DuplicateReceiptId => {
+            observation.verdict = "DUPLICATE"
+            observation.evidence_note = "Duplicate receipt ID rejected ($matched_receipts receipt(s), $eligible_count eligible)."
+        },
+        .DuplicateCheckReceipt => {
+            observation.verdict = "DUPLICATE"
+            observation.evidence_note = "Duplicate eligible receipts for check ($eligible_count eligible of $matched_receipts receipt(s))."
+        },
+        .InterruptedOrUnknownStatus => {
+            observation.verdict = "UNKNOWN"
+            observation.evidence_note = "Unknown or interrupted evidence ($matched_receipts receipt(s), $eligible_count eligible)."
+        },
+        .MissingRequiredCheck => {
+            observation.verdict = "MISSING"
+            observation.evidence_note = "No receipts recorded for this required check (0 matched)."
+        },
+        _ => {
+            observation.verdict = "REJECTED"
+            observation.evidence_note = "Receipt rejected by policy ($matched_receipts receipt(s), $eligible_count eligible)."
+        },
+    }
+}
+
+priv fn observe_check(candidate: CandidateSpec, check: RequiredCheck, receipts: Vec<ParsedReceipt>,
+                      assessments: Vec<ReceiptAssessment>, stale_dup_ids: Vec<str>,
+                      malformed_dup_ids: Vec<str>, mut report: GateReport) -> bool {
+    let observation = CheckObservation {
+        check_id: check.check_id.clone(), kind: check.kind.clone(), candidate_revision: candidate.candidate_revision.clone(),
+        observed_revision: "", observed_status: "", producer: "", verdict: "MISSING",
+        matched_receipts: 0u64, eligible_receipts: 0u64, rejected_receipts: 0u64,
+        primary_reason: .MissingRequiredCheck,
+        evidence_note: "No receipts recorded for this required check (0 matched).",
+    }
+    let sample: Option<EvidenceReceipt> = .None
+    let fallback: Option<EvidenceReceipt> = .None
+    let confirmed_fail: Option<EvidenceReceipt> = .None
+    let matched_receipts = 0u64
+    let eligible_count = 0u64
+    let eligible_passed = 0u64
+    let eligible_failed = 0u64
+    let stale = false
+    let unknown = false
+    let best_rejection: Option<GateReasonCode> = .None
+    let naive_pass = false
+    for i in 0..receipts.len() {
+        let assessment = assessments[i]
+        if assessment.check_id != check.check_id { continue }
+        matched_receipts += 1
+        if assessment.best_rejection is .Some(code) {
+            best_rejection = pick_better_hold_reason(best_rejection, code)
+        }
+        if receipts[i].receipt is .Some(receipt) {
+            naive_pass = receipt.status == "passed"
+            if fallback.is_none() || (assessment.stale && !stale) || (!stale && assessment.unknown && !unknown) {
+                fallback = .Some(receipt.clone())
+            }
+            if assessment.valid_for_check && receipt.status == "failed" && confirmed_fail.is_none() {
+                confirmed_fail = .Some(receipt.clone())
+            }
+            if assessment.eligible {
+                eligible_count += 1
+                if receipt.status == "passed" {
+                    eligible_passed += 1
+                } else if receipt.status == "failed" {
+                    eligible_failed += 1
+                }
+                if sample.is_none() {
+                    sample = .Some(receipt.clone())
+                }
+            }
+        }
+        stale = stale || assessment.stale
+        if assessment.duplicate_id {
+            let ids = receipt_ids_of(receipts[i])
+            if (ids.any { id => stale_dup_ids.any { s => s == id } }) {
+                stale = true
+                best_rejection = pick_better_hold_reason(best_rejection, .WrongRevisionStale)
+            }
+            if (ids.any { id => malformed_dup_ids.any { m => m == id } }) {
+                best_rejection = pick_better_hold_reason(best_rejection, .MalformedReceipt)
+            }
+        }
+        unknown = unknown || assessment.unknown
+    }
+
+    let rejected_count = matched_receipts - eligible_count
+    observation.matched_receipts = matched_receipts
+    observation.eligible_receipts = eligible_count
+    observation.rejected_receipts = rejected_count
+
+    let shown = if confirmed_fail.is_some() {
+        confirmed_fail.clone()
+    } else if sample.is_some() {
+        move sample
+    } else {
+        move fallback
+    }
+    if shown is .Some(receipt) {
+        observation.observed_revision = receipt.revision.clone()
+        observation.observed_status = normalize_observed_status(receipt.status)
+        observation.producer = receipt.producer.clone()
+    }
+    if eligible_count > 1 {
+        report.observed_facts.receipts_duplicate_or_conflict += 1
+        if eligible_passed > 0 && eligible_failed > 0 {
+            reason(mut report, .ConflictingCheckReceipts, .Block, check.check_id, "", "Eligible receipts disagree on the check status.")
+            if confirmed_fail is .Some(fail_rcpt) {
+                reason(mut report, .CheckFailed, .Block, check.check_id, fail_rcpt.receipt_id, "The required check failed.")
+            }
+            report.observed_facts.checks_failed += 1
+            observation.verdict = "CONFLICT"
+            observation.primary_reason = .ConflictingCheckReceipts
+            observation.evidence_note = "Conflicting eligible receipts ($eligible_passed passed, $eligible_failed failed; $matched_receipts total)."
+        } else if confirmed_fail is .Some(fail_rcpt) {
+            reason(mut report, .DuplicateCheckReceipt, .Hold, check.check_id, "", "More than one eligible receipt covers the check.")
+            reason(mut report, .CheckFailed, .Block, check.check_id, fail_rcpt.receipt_id, "The required check failed.")
+            report.observed_facts.checks_failed += 1
+            observation.verdict = "FAIL"
+            observation.primary_reason = .CheckFailed
+            observation.evidence_note = "Required check failed ($matched_receipts receipt(s), $eligible_count eligible, $rejected_count rejected)."
+        } else {
+            reason(mut report, .DuplicateCheckReceipt, .Hold, check.check_id, "", "More than one eligible receipt covers the check.")
+            let code: GateReasonCode = match pick_better_hold_reason(best_rejection, .DuplicateCheckReceipt) {
+                .Some(c) => c,
+                .None => .DuplicateCheckReceipt,
+            }
+            apply_check_hold_observation(mut observation, matched_receipts, eligible_count, code)
+        }
+    } else if confirmed_fail is .Some(fail_rcpt) {
+        reason(mut report, .CheckFailed, .Block, check.check_id, fail_rcpt.receipt_id, "The required check failed.")
+        report.observed_facts.checks_failed += 1
+        observation.verdict = "FAIL"
+        observation.primary_reason = .CheckFailed
+        observation.evidence_note = "Required check failed ($matched_receipts receipt(s), $eligible_count eligible, $rejected_count rejected)."
+    } else if eligible_count == 1 {
+        if rejected_count > 0 {
+            let code: GateReasonCode = match best_rejection {
+                .Some(c) => c,
+                .None => .MissingRequiredCheck,
+            }
+            apply_check_hold_observation(mut observation, matched_receipts, eligible_count, code)
+        } else {
+            report.observed_facts.checks_passed += 1
+            observation.verdict = "PASS"
+            observation.primary_reason = .AllRequiredChecksPassed
+            observation.evidence_note = "1 eligible passing receipt matched candidate revision ($matched_receipts receipt(s))."
+        }
+    } else {
+        reason(mut report, .MissingRequiredCheck, .Hold, check.check_id, "", "No eligible receipt covers the required check.")
+        let code: GateReasonCode = if matched_receipts > 0 {
+            match best_rejection {
+                .Some(c) => c,
+                .None => .MissingRequiredCheck,
+            }
+        } else {
+            .MissingRequiredCheck
+        }
+        apply_check_hold_observation(mut observation, matched_receipts, eligible_count, code)
+    }
+    report.check_observations.push(move observation)
+    naive_pass
+}
+
+pub fn primary_gate_reason(report: GateReport) -> GateReason {
+    let best: Option<GateReason> = .None
+    for item in report.reasons {
+        if item.decision != report.decision { continue }
+        if best is .Some(current) {
+            if report.decision == .Hold && hold_reason_priority(item.code) < hold_reason_priority(current.code) {
+                best = .Some(item.clone())
+            }
+        } else {
+            best = .Some(item.clone())
+        }
+    }
+    match best {
+        .Some(reason) => move reason,
+        .None => GateReason {
+            code: .AllRequiredChecksPassed,
+            decision: .Allow,
+            check_id: "",
+            receipt_id: "",
+            detail: "Every required check has one eligible passing receipt.",
+        },
+    }
+}
+
+priv fn recommendation(primary: GateReason, revision: str) -> str {
+    let check = std.json.encode(primary.check_id)
+    let rev = std.json.encode(revision)
+    match primary.code {
+        .AllRequiredChecksPassed => "Proceed with candidate revision $rev.",
+        .InvalidCandidatePolicy => "Correct the candidate policy before evaluating it again.",
+        .CandidateDirtyTree => "Commit or remove working-tree changes and collect receipts for the clean revision.",
+        .CheckFailed => "Inspect the failure for $check and rerun the required checks after any fix.",
+        .ConflictingCheckReceipts => "Resolve the conflicting receipts for $check and submit one fresh receipt.",
+        .DuplicateReceiptId | .DuplicateCheckReceipt => "Remove duplicate receipts and resubmit one receipt per required check.",
+        .UnsupportedSchemaVersion | .MalformedReceipt => "Regenerate the candidate policy and receipts using schema version 1.",
+        .WrongProjectOrSource => "Collect fresh receipts from the matching project and source_origin for revision $rev.",
+        .ReceiptDirtyTree => "Rerun the affected checks from a clean working tree at revision $rev.",
+        .ProducerNotAllowed | .CheckKindMismatch => "Collect the required evidence for $check using a matching check kind and an allowed producer.",
+        .MissingRequiredCheck | .WrongRevisionStale | .InterruptedOrUnknownStatus => "Rerun the affected checks and collect completed receipts for revision $rev.",
+    }
+}
+
+@overflow(wrap)
+priv fn hash_hex(payload: str) -> str {
+    let hash: u64 = 0xcbf29ce484222325
+    for i in 0..payload.len() {
+        hash = (hash ^ payload.byte(i).to_u64()) * 0x100000001b3
+    }
+    let digits = "0123456789abcdef"
+    let hex = ""
+    for i in 0..16 {
+        let digit = (hash >> ((15 - i) * 4)) & 15
+        hex.push(digits[digit..digit + 1])
+    }
+    hex
+}
+
+pub fn evaluate_gate(candidate: CandidateSpec, receipts: Vec<ParsedReceipt>) -> GateReport {
+    let report = GateReport {
+        schema_version: contract_version(), decision: .Allow, exit_code: 0,
+        project_id: candidate.project_id.clone(), candidate_revision: candidate.candidate_revision.clone(),
+        working_tree_clean: candidate.working_tree_clean, source_origin: candidate.source_origin.clone(),
+        reasons: [], check_observations: [], rejected_receipts: [], next_action: "", report_hash_hex: "",
+        observed_facts: ObservedFacts {
+            required_checks_total: candidate.required_checks.len(), receipts_total: receipts.len(),
+            checks_passed: 0, checks_failed: 0, receipts_stale_or_wrong_rev: 0, receipts_duplicate_or_conflict: 0,
+            receipts_unknown_or_interrupted: 0, receipts_malformed_or_unsupported: 0, unrecognized_extra_fields: 0,
+        },
+        uncertainty: [
+            "Local format and revision check only; no cryptographic attestation or signing.",
+            "Receipts are only as trustworthy as their producer; arbitrary receipt fields confer no authority.",
+        ],
+        naive_baseline: NaiveBaselineComparison {
+            naive_allows: false, naive_label: "", diverges_from_gate: false, explanation: "",
+        },
+    }
+    validate_candidate(candidate, mut report)
+    let all_seen_ids: Vec<str> = []
+    let duplicated_ids: Vec<str> = []
+    for parsed in receipts {
+        for id in receipt_ids_of(parsed) {
+            if (all_seen_ids.any { seen => seen == id }) {
+                if !(duplicated_ids.any { dup => dup == id }) {
+                    duplicated_ids.push(id.clone())
+                }
+            } else {
+                all_seen_ids.push(id.clone())
+            }
+        }
+    }
+    report.observed_facts.receipts_duplicate_or_conflict += duplicated_ids.len()
+
+    let assessments: Vec<ReceiptAssessment> = []
+    let extra_names: Vec<str> = []
+    for parsed in receipts {
+        assessments.push(validate_receipt(candidate, parsed, duplicated_ids, mut report))
+        report.observed_facts.unrecognized_extra_fields += parsed.extra_fields.len()
+        for name in parsed.extra_fields {
+            if extra_names.len() < 12 && !(extra_names.any { recorded => recorded == name }) {
+                extra_names.push(name.clone())
+            }
+        }
+    }
+    if !extra_names.is_empty() {
+        let names = std.json.encode(extra_names)
+        let suffix = if extra_names.len() == 12 { " (showing at most 12 distinct names)" } else { "" }
+        report.uncertainty.push("Unrecognized receipt fields were ignored and never executed: $names$suffix.")
+    }
+
+    let stale_dup_ids: Vec<str> = []
+    let malformed_dup_ids: Vec<str> = []
+    for i in 0..receipts.len() {
+        if assessments[i].duplicate_id && (assessments[i].stale || assessments[i].malformed) {
+            let ids = receipt_ids_of(receipts[i])
+            for id in ids {
+                if (duplicated_ids.any { dup => dup == id }) {
+                    if assessments[i].stale && !(stale_dup_ids.any { s => s == id }) {
+                        stale_dup_ids.push(id.clone())
+                    }
+                    if assessments[i].malformed && !(malformed_dup_ids.any { m => m == id }) {
+                        malformed_dup_ids.push(id.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    let naive = !candidate.required_checks.is_empty()
+    for check in candidate.required_checks {
+        let latest_passed = observe_check(candidate, check, receipts, assessments, stale_dup_ids, malformed_dup_ids, mut report)
+        naive = naive && latest_passed
+    }
+    for item in report.reasons {
+        if item.decision == .Block {
+            report.decision = .Block
+            break
+        }
+        report.decision = .Hold
+    }
+    if report.decision == .Allow {
+        reason(mut report, .AllRequiredChecksPassed, .Allow, "", "", "Every required check has one eligible passing receipt.")
+    }
+    if (report.reasons.any { item => item.decision == .Hold }) {
+        let revision = std.json.encode(candidate.candidate_revision)
+        report.uncertainty.push("Unresolved evidence requirements remain for candidate revision $revision. See the reasons and check observations.")
+    }
+    let primary = primary_gate_reason(report)
+    report.next_action = recommendation(primary, candidate.candidate_revision)
+    let diverges = naive != (report.decision == .Allow)
+    report.exit_code = gate_exit_code(report.decision)
+    report.naive_baseline = NaiveBaselineComparison {
+        naive_allows: naive, naive_label: if naive { "ALLOW (naive latest)" } else { "NON-GREEN" },
+        diverges_from_gate: diverges,
+        explanation: if diverges {
+            "The latest decoded status per required check looks green. Policy and receipt validation prevent release."
+        } else {
+            "The latest decoded status per required check gives the same release result here."
+        },
+    }
+    let payload = "${std.json.encode(candidate)}\n${std.json.encode(receipts)}\n${std.json.encode(report.decision)}\n${std.json.encode(report.reasons)}\n${std.json.encode(report.check_observations)}"
+    report.report_hash_hex = hash_hex(payload)
+    move report
+}
+
+pub fn evaluate_gate_clean(candidate: CandidateSpec, receipts: Vec<EvidenceReceipt>) -> GateReport {
+    let parsed: Vec<ParsedReceipt> = []
+    for receipt in receipts {
+        parsed.push(ParsedReceipt {
+            index: parsed.len(), receipt: .Some(receipt.clone()), malformed_reason: .None,
+            extra_fields: [], has_duplicate_json_key: false,
+        })
+    }
+    evaluate_gate(candidate, parsed)
+}
+
+pub fn evaluate_gate_json(candidate_json: str, receipts_json: str) -> Result<GateReport, ParseError> {
+    match parse_candidate_json(candidate_json) {
+        .Err(error) => .Err(move error),
+        .Ok(candidate) => match parse_receipts_json(receipts_json) {
+            .Err(error) => .Err(move error),
+            .Ok(receipts) => .Ok(evaluate_gate(candidate, receipts)),
+        },
+    }
+}
+
+pub fn serialize_gate_report_json(report: GateReport) -> str {
+    std.json.encode(report)
+}

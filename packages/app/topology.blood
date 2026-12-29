@@ -1,0 +1,346 @@
+namespace chaos.app
+
+priv fn edge_status_at(snap: chaos.sim.StepSnapshot, from_idx: u64, to_idx: u64) -> chaos.sim.EdgeStatus {
+    let idx = from_idx * 4u64 + to_idx
+    if idx < snap.edges.len() {
+        snap.edges[idx].status
+    } else {
+        .Idle
+    }
+}
+
+priv fn node_status_at(snap: chaos.sim.StepSnapshot, actor_idx: u64) -> chaos.sim.NodeStatus {
+    if actor_idx < snap.nodes.len() {
+        snap.nodes[actor_idx].status
+    } else {
+        .Idle
+    }
+}
+
+priv fn lock_readout_for(snap: chaos.sim.StepSnapshot, actor: chaos.sim.ActorId) -> (str, bool) {
+    for i in 0..snap.active_locks.len() {
+        let lock = snap.active_locks[i]
+        if lock.owner == actor {
+            return ("lock: ${lock.scope} · ${lock.task_id} r${lock.revision}", true)
+        }
+    }
+    ("no active lock", false)
+}
+
+priv fn draw_arrowhead(mut c: ui.canvas.Ctx, from_pt: ui.canvas.Pt, tip: ui.canvas.Pt, col: ui.Color, len_pt: f32, half_w: f32) {
+    let dx = tip.x - from_pt.x
+    let dy = tip.y - from_pt.y
+    let d = std.f32.sqrt(dx * dx + dy * dy)
+    if d < 0.001 { return }
+    let ux = dx / d
+    let uy = dy / d
+    let px = -uy
+    let py = ux
+    let bx = tip.x - ux * len_pt
+    let by = tip.y - uy * len_pt
+    let left = ui.canvas.Pt.new(bx + px * half_w, by + py * half_w)
+    let right = ui.canvas.Pt.new(bx - px * half_w, by - py * half_w)
+    c.tri_solid(tip, left, right, col, 0u32)
+}
+
+priv fn draw_directed_bezier(
+    mut c: ui.canvas.Ctx,
+    p0: ui.canvas.Pt,
+    c1: ui.canvas.Pt,
+    c2: ui.canvas.Pt,
+    p1: ui.canvas.Pt,
+    status: chaos.sim.EdgeStatus,
+    animate_pulse: bool,
+) {
+    if status == .Idle {
+        let idle_ink = border_hairline().with_alpha(0.55)
+        c.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
+            width: 1.2,
+            ink: idle_ink,
+            drift: .Still,
+        })
+        draw_arrowhead(mut c, c2, p1, border_subtle().with_alpha(0.60), 5.5, 2.6)
+        return
+    }
+
+    let col = edge_status_color(status)
+    c.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
+        width: 5.5,
+        ink: col.with_alpha(0.16),
+        drift: .Still,
+    })
+
+    c.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
+        width: 2.1,
+        ink: col.with_alpha(0.94),
+        drift: .Still,
+    })
+
+    if animate_pulse {
+        c.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
+            width: 3.0,
+            ink: ink_primary().with_alpha(0.92),
+            s0: 0.0,
+            s1: 0.24,
+            tail_feather_px: 10.0,
+            drift: .Slide { period_ns: 1050000000u64 },
+        })
+    } else {
+        c.cubic_bezier(p0, c1, c2, p1, ui.canvas.StrokeStyle {
+            width: 2.8,
+            ink: ui.Color.mix_srgb(col, ink_primary(), 0.35),
+            s0: 0.42,
+            s1: 0.62,
+            tail_feather_px: 6.0,
+            drift: .Still,
+        })
+    }
+
+    c.arc(p0, 2.4, 0.0, 6.283185, ui.canvas.StrokeStyle {
+        width: 1.6,
+        ink: col.with_alpha(0.90),
+        drift: .Still,
+    })
+    draw_arrowhead(mut c, c2, p1, col, 7.5, 3.8)
+}
+
+pub fn paint_topology_wires(mut c: ui.canvas.Ctx, snap: chaos.sim.StepSnapshot, animate_pulse: bool) {
+    // Stage dimensions: 876 x 182 pt.
+    // Col 1 (Orchestrator): x 0..204, y 49..133.
+    // Col 2 (Worker Alpha): x 336..540, y 0..84; (Worker Beta): x 336..540, y 98..182.
+    // Col 3 (Reviewer Gate): x 672..876, y 49..133.
+
+    // Corridor: Orchestrator (0) <-> Worker Alpha (1)
+    let e_0_1 = edge_status_at(snap, 0u64, 1u64)
+    let e_1_0 = edge_status_at(snap, 1u64, 0u64)
+    draw_directed_bezier(
+        mut c,
+        ui.canvas.Pt.new(205.0, 74.0),
+        ui.canvas.Pt.new(268.0, 74.0),
+        ui.canvas.Pt.new(272.0, 34.0),
+        ui.canvas.Pt.new(334.0, 34.0),
+        e_0_1,
+        animate_pulse,
+    )
+    draw_directed_bezier(
+        mut c,
+        ui.canvas.Pt.new(334.0, 48.0),
+        ui.canvas.Pt.new(272.0, 48.0),
+        ui.canvas.Pt.new(268.0, 84.0),
+        ui.canvas.Pt.new(205.0, 84.0),
+        e_1_0,
+        animate_pulse,
+    )
+
+    // Corridor: Orchestrator (0) <-> Worker Beta (2)
+    let e_0_2 = edge_status_at(snap, 0u64, 2u64)
+    let e_2_0 = edge_status_at(snap, 2u64, 0u64)
+    draw_directed_bezier(
+        mut c,
+        ui.canvas.Pt.new(205.0, 98.0),
+        ui.canvas.Pt.new(268.0, 98.0),
+        ui.canvas.Pt.new(272.0, 134.0),
+        ui.canvas.Pt.new(334.0, 134.0),
+        e_0_2,
+        animate_pulse,
+    )
+    draw_directed_bezier(
+        mut c,
+        ui.canvas.Pt.new(334.0, 148.0),
+        ui.canvas.Pt.new(272.0, 148.0),
+        ui.canvas.Pt.new(268.0, 108.0),
+        ui.canvas.Pt.new(205.0, 108.0),
+        e_2_0,
+        animate_pulse,
+    )
+
+    // Corridor: Worker Alpha (1) <-> Reviewer Gate (3)
+    let e_1_3 = edge_status_at(snap, 1u64, 3u64)
+    let e_3_1 = edge_status_at(snap, 3u64, 1u64)
+    draw_directed_bezier(
+        mut c,
+        ui.canvas.Pt.new(542.0, 34.0),
+        ui.canvas.Pt.new(604.0, 34.0),
+        ui.canvas.Pt.new(608.0, 74.0),
+        ui.canvas.Pt.new(670.0, 74.0),
+        e_1_3,
+        animate_pulse,
+    )
+    draw_directed_bezier(
+        mut c,
+        ui.canvas.Pt.new(670.0, 84.0),
+        ui.canvas.Pt.new(608.0, 84.0),
+        ui.canvas.Pt.new(604.0, 48.0),
+        ui.canvas.Pt.new(542.0, 48.0),
+        e_3_1,
+        animate_pulse,
+    )
+
+    // Corridor: Worker Beta (2) <-> Reviewer Gate (3)
+    let e_2_3 = edge_status_at(snap, 2u64, 3u64)
+    let e_3_2 = edge_status_at(snap, 3u64, 2u64)
+    draw_directed_bezier(
+        mut c,
+        ui.canvas.Pt.new(542.0, 134.0),
+        ui.canvas.Pt.new(604.0, 134.0),
+        ui.canvas.Pt.new(608.0, 98.0),
+        ui.canvas.Pt.new(670.0, 98.0),
+        e_2_3,
+        animate_pulse,
+    )
+    draw_directed_bezier(
+        mut c,
+        ui.canvas.Pt.new(670.0, 108.0),
+        ui.canvas.Pt.new(608.0, 108.0),
+        ui.canvas.Pt.new(604.0, 148.0),
+        ui.canvas.Pt.new(542.0, 148.0),
+        e_3_2,
+        animate_pulse,
+    )
+
+    // Optional cross-worker link if ever non-idle in a snapshot:
+    let e_1_2 = edge_status_at(snap, 1u64, 2u64)
+    if e_1_2 != .Idle {
+        draw_directed_bezier(
+            mut c,
+            ui.canvas.Pt.new(432.0, 85.0),
+            ui.canvas.Pt.new(432.0, 89.0),
+            ui.canvas.Pt.new(432.0, 93.0),
+            ui.canvas.Pt.new(432.0, 97.0),
+            e_1_2,
+            animate_pulse,
+        )
+    }
+    let e_2_1 = edge_status_at(snap, 2u64, 1u64)
+    if e_2_1 != .Idle {
+        draw_directed_bezier(
+            mut c,
+            ui.canvas.Pt.new(444.0, 97.0),
+            ui.canvas.Pt.new(444.0, 93.0),
+            ui.canvas.Pt.new(444.0, 89.0),
+            ui.canvas.Pt.new(444.0, 85.0),
+            e_2_1,
+            animate_pulse,
+        )
+    }
+}
+
+priv fn draw_legend_item(mut v: ui.View<Msg>, key_prefix: str, label: str, col: ui.Color) {
+    let dot_st = v.style(ui.Style { bg: .Some(col), radius: 3.5 })
+    let lbl_st = v.style(text_style(ink_secondary(), 10.0, ui.FACE_MEDIUM))
+    v.row("${key_prefix}_item", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        v.rect("${key_prefix}_dot", ui.Box { w: .Fixed { pt: 7.0 }, h: .Fixed { pt: 7.0 }, style: dot_st })
+        v.text("${key_prefix}_lbl", label, lbl_st)
+    }
+}
+
+priv fn draw_actor_card(
+    mut v: ui.View<Msg>,
+    key_prefix: str,
+    actor: chaos.sim.ActorId,
+    status: chaos.sim.NodeStatus,
+    lock_text: str,
+    has_lock: bool,
+) {
+    let tone = node_status_tone(status)
+    let card_border = if status == .Idle { border_hairline() } else { tone.border }
+    let outer_st = v.style(ui.Style {
+        bg: .Some(bg_card()),
+        border: .Some(card_border),
+        border_w: 1.0,
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 8.0),
+        clip_children: true,
+    })
+    let name_st = v.style(text_style(ink_primary(), 12.0, ui.FACE_SEMIBOLD))
+    let role_st = v.style(text_style(ink_secondary(), 10.0, ui.FACE_REGULAR))
+
+    let lock_bg = if has_lock { tint_warm() } else { bg_track() }
+    let lock_border = if has_lock { border_warm() } else { border_hairline() }
+    let lock_fg = if has_lock { accent_warm() } else { ink_muted() }
+    let lock_box_st = v.style(ui.Style {
+        bg: .Some(lock_bg),
+        border: .Some(lock_border),
+        border_w: 1.0,
+        radius: 4.0,
+        pad: ui.Insets.xy(6.0, 3.0),
+    })
+    let lock_txt_st = v.style(tabular_style(lock_fg, 9.5))
+
+    v.col("${key_prefix}_card", ui.Box {
+        w: .Fixed { pt: 204.0 },
+        h: .Fixed { pt: 84.0 },
+        justify: .SpaceBetween,
+        style: outer_st,
+    }) { mut v =>
+        v.row("${key_prefix}_top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("${key_prefix}_name", actor_name(actor), name_st)
+            draw_pill(mut v, "${key_prefix}_badge", node_status_label(status), tone, 8.5, ui.Insets.xy(5.5, 1.5))
+        }
+        v.text("${key_prefix}_role", actor_role(actor), role_st)
+        v.row("${key_prefix}_lock_row", ui.Box { w: .Fill, h: .Hug, align: .Center, style: lock_box_st }) { mut v =>
+            v.text("${key_prefix}_lock_txt", lock_text, lock_txt_st)
+        }
+    }
+}
+
+pub fn draw_topology_panel(s: AppState, snap: chaos.sim.StepSnapshot, mut v: ui.View<Msg>) {
+    let panel_st = v.style(panel_style(ui.Insets.xy(14.0, 10.0)))
+    let hdr_st = v.style(text_style(ink_primary(), 11.0, ui.FACE_SEMIBOLD))
+    let sub_st = v.style(text_style(ink_muted(), 10.0, ui.FACE_REGULAR))
+    let sep_st = v.style(text_style(ink_muted(), 10.0, ui.FACE_REGULAR))
+    let animate_pulse = s.playing && !s.reduced_motion
+
+    let s_orch = node_status_at(snap, 0u64)
+    let s_alpha = node_status_at(snap, 1u64)
+    let s_beta = node_status_at(snap, 2u64)
+    let s_gate = node_status_at(snap, 3u64)
+
+    let (l_orch, has_orch) = lock_readout_for(snap, .Orchestrator)
+    let (l_alpha, has_alpha) = lock_readout_for(snap, .WorkerAlpha)
+    let (l_beta, has_beta) = lock_readout_for(snap, .WorkerBeta)
+    let (l_gate, has_gate) = lock_readout_for(snap, .ReviewerGate)
+
+    v.col("topology_panel", ui.Box { w: .Fill, h: .Fixed { pt: 232.0 }, gap: 6.0, style: panel_st }) { mut v =>
+        v.row("topo_hdr", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("topo_title", "AGENT MISSION TOPOLOGY", hdr_st)
+            v.text("topo_sub", "4-node synthetic lease & verification graph", sub_st)
+            v.space()
+            v.row("topo_legend", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                draw_legend_item(mut v, "leg_idle", "Idle", border_subtle())
+                v.text("leg_s1", "·", sep_st)
+                draw_legend_item(mut v, "leg_act", "Active", accent_warm())
+                v.text("leg_s2", "·", sep_st)
+                draw_legend_item(mut v, "leg_flt", "Fault", accent_fault())
+                v.text("leg_s3", "·", sep_st)
+                draw_legend_item(mut v, "leg_ver", "Verified", accent_mint())
+            }
+        }
+
+        v.stack("topo_stage", ui.Box { w: .Fixed { pt: 876.0 }, h: .Fixed { pt: 182.0 } }) { mut v =>
+            v.canvas("topo_wires", ui.Size { w: 876.0, h: 182.0 }) { mut c, _t =>
+                paint_topology_wires(mut c, snap, animate_pulse)
+            }
+
+            v.row("topo_cols", ui.Box {
+                w: .Fixed { pt: 876.0 },
+                h: .Fixed { pt: 182.0 },
+                justify: .SpaceBetween,
+                align: .Center,
+            }) { mut v =>
+                draw_actor_card(mut v, "node_orch", .Orchestrator, s_orch, l_orch, has_orch)
+
+                v.col("node_workers_col", ui.Box {
+                    w: .Fixed { pt: 204.0 },
+                    h: .Fixed { pt: 182.0 },
+                    justify: .SpaceBetween,
+                }) { mut v =>
+                    draw_actor_card(mut v, "node_alpha", .WorkerAlpha, s_alpha, l_alpha, has_alpha)
+                    draw_actor_card(mut v, "node_beta", .WorkerBeta, s_beta, l_beta, has_beta)
+                }
+
+                draw_actor_card(mut v, "node_gate", .ReviewerGate, s_gate, l_gate, has_gate)
+            }
+        }
+    }
+}

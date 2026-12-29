@@ -1,0 +1,72 @@
+namespace chaos.sim
+
+pub fn version_tag() -> str {
+    "0.1.0-mvp"
+}
+
+pub fn serialize_trace_json(trace: SimulationTrace) -> str {
+    std.json.encode(trace)
+}
+
+@overflow(wrap)
+priv fn fnv1a64(text: str) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325
+    for i in 0..text.len() {
+        hash = (hash ^ text.byte(i).to_u64()) * 0x100000001b3
+    }
+    hash
+}
+
+priv fn hex64(value: u64) -> str {
+    let digits = "0123456789abcdef"
+    let hex = ""
+    for i in 0..16 {
+        let digit = (value >> ((15 - i) * 4)) & 15
+        hex.push(digits[digit..digit + 1])
+    }
+    hex
+}
+
+priv fn assemble_trace(scenario: ScenarioId, seed: u64, max_retries: u64, budget: u64, tasks_total: u64,
+                       move events: Vec<TraceEvent>) -> SimulationTrace {
+    let step = snapshot_events(events, budget, events.len())
+    let outcome: ScenarioOutcome = if step.halted {
+        .HaltedUnrecoverable
+    } else if step.faults_injected > 0 {
+        .Recovered
+    } else {
+        .Passed
+    }
+    let payload = std.json.encode(events)
+    let hash = hex64(fnv1a64("${scenario.slug()}\n$seed\n$payload"))
+    let trace = SimulationTrace {
+        schema_version: 1, simulated: true,
+        disclaimer: "Synthetic offline simulation. Its finite model and trace checks cover only the modeled protocol.",
+        scenario_id: scenario.slug(), scenario_title: scenario.title(), seed, max_retries, budget_limit: budget,
+        events: move events,
+        summary: SimulationSummary {
+            scenario_outcome: outcome, tasks_total, tasks_completed: step.tasks_completed,
+            tasks_failed: step.tasks_failed, total_attempts: step.total_attempts, faults_injected: step.faults_injected,
+            retries_scheduled: step.retries_scheduled, duplicates_suppressed: step.duplicates_suppressed,
+            stale_or_conflict_rejected: step.stale_or_conflict_rejected, budget_initial: budget,
+            budget_remaining: step.budget_remaining, trace_hash_hex: move hash, simulated: true,
+        },
+        verification: VerificationReport {
+            all_passed: false, invariants_checked: 0, checks: [], violations: [], verifier_note: "",
+        },
+    }
+    trace.verification = verify_trace(trace)
+    move trace
+}
+
+pub fn run_simulation(scenario: ScenarioId, seed: u64) -> SimulationTrace {
+    provide { ChaosClock.Deterministic, ChaosRng.Seeded(seed), WorkerRuntime.Simulated } {
+        run_simulation_with_services(scenario, seed)
+    }
+}
+
+pub fn verify_replay_determinism(scenario: ScenarioId, seed: u64) -> bool {
+    let a = run_simulation(scenario, seed)
+    let b = run_simulation(scenario, seed)
+    a.summary.trace_hash_hex == b.summary.trace_hash_hex && serialize_trace_json(a) == serialize_trace_json(b)
+}

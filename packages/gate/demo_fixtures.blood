@@ -1,0 +1,56 @@
+namespace chaos.gate
+
+priv fn fallback_receipt(revision: str, review: bool, status: str, index: u64) -> ParsedReceipt {
+    let check_id = if review { "demo-review" } else { "unit-tests" }
+    ParsedReceipt {
+        index, malformed_reason: .None, extra_fields: [], has_duplicate_json_key: false,
+        receipt: .Some(EvidenceReceipt {
+            schema_version: contract_version(), receipt_id: "fallback-$revision-$check_id", check_id: move check_id,
+            kind: if review { "review" } else { "test" }, status: status.clone(), project_id: "fictional-ledger",
+            revision: revision.clone(), working_tree_clean: true,
+            producer: if review { "demo-static-review" } else { "demo-unittest-runner" },
+            source_origin: "simulated-fallback",
+            origin: "SIMULATED FALLBACK", recorded_at_utc: "2026-12-27T00:00:00Z",
+            summary: "SIMULATED FALLBACK: recorded status $status.", artifact_ref: "simulated-fallback",
+        }),
+    }
+}
+
+priv fn fallback_case(id: str, title: str, description: str, revision: str,
+                      decision: GateDecision, move receipts: Vec<ParsedReceipt>) -> DemoCase {
+    DemoCase {
+        case_id: id.clone(), title: title.clone(), description: description.clone(),
+        origin_label: "SIMULATED FALLBACK", expected_decision: decision, expected_exit_code: gate_exit_code(decision),
+        candidate: CandidateSpec {
+            schema_version: contract_version(), project_id: "fictional-ledger", candidate_revision: revision.clone(),
+            working_tree_clean: true, source_origin: "simulated-fallback",
+            required_checks: [
+                RequiredCheck { check_id: "unit-tests", kind: "test", allowed_producers: ["demo-unittest-runner"] },
+                RequiredCheck { check_id: "demo-review", kind: "review", allowed_producers: ["demo-static-review"] },
+            ],
+        },
+        receipts: move receipts,
+    }
+}
+
+pub fn builtin_demo_bundle() -> DemoBundle {
+    DemoBundle {
+        schema_version: contract_version(),
+        bundle_title: "Fictional Ledger — Software-Factory Release Gate Demo",
+        source_origin: "SIMULATED FALLBACK",
+        disclaimer: "SIMULATED FALLBACK: fictional revisions and receipts for demonstrating the gate.",
+        cases: [
+            fallback_case("base_pass", "Base Pass (rev1)", "Both required checks pass at rev1.", "rev1", .Allow,
+                          move [fallback_receipt("rev1", false, "passed", 0), fallback_receipt("rev1", true, "passed", 1)]),
+            fallback_case("stale_after_change", "Stale After Change (rev2)", "The passing receipts describe rev1.", "rev2", .Hold,
+                          move [fallback_receipt("rev1", false, "passed", 0), fallback_receipt("rev1", true, "passed", 1)]),
+            fallback_case("current_fail", "Current Failure (rev2)", "The required tests fail at rev2.", "rev2", .Block,
+                          move [fallback_receipt("rev2", false, "failed", 0), fallback_receipt("rev2", true, "passed", 1)]),
+            fallback_case("current_pass", "Current Pass (rev3)", "Both required checks pass at rev3.", "rev3", .Allow,
+                          move [fallback_receipt("rev3", false, "passed", 0), fallback_receipt("rev3", true, "passed", 1)]),
+            fallback_case("edge_duplicate_unknown", "Duplicate and Interrupted (rev3)", "An interrupted receipt repeats a receipt ID.", "rev3", .Hold,
+                          move [fallback_receipt("rev3", false, "passed", 0), fallback_receipt("rev3", true, "passed", 1),
+                                fallback_receipt("rev3", false, "interrupted", 2)]),
+        ],
+    }
+}
